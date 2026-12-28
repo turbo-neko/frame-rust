@@ -388,9 +388,9 @@ fn smtc_worker_loop(
         }
 
         let poll_ms = if last_sent.state == MediaPlaybackState::Playing {
-            300
+            120
         } else {
-            750
+            500
         };
         let (lock, cvar) = wake;
         if let Ok(guard) = lock.lock() {
@@ -441,6 +441,15 @@ fn execute_transport(
         MediaTransportCommand::Previous => session.TrySkipPreviousAsync().ok(),
         MediaTransportCommand::PlayPause => session.TryTogglePlayPauseAsync().ok(),
         MediaTransportCommand::Next => session.TrySkipNextAsync().ok(),
+        MediaTransportCommand::SetRepeat(enabled) => {
+            let mode = if enabled {
+                windows::Media::MediaPlaybackAutoRepeatMode::Track
+            } else {
+                windows::Media::MediaPlaybackAutoRepeatMode::None
+            };
+            session.TryChangeAutoRepeatModeAsync(mode).ok()
+        }
+        MediaTransportCommand::SeekToStart => session.TryChangePlaybackPositionAsync(0).ok(),
     };
     if let Some(op) = op {
         let _ = await_async_op(op, SMTC_THUMB_TIMEOUT, stop_flag);

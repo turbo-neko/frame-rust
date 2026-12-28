@@ -5,6 +5,8 @@
 mod audio_owner;
 #[cfg(windows)]
 mod clone_show;
+#[cfg(windows)]
+mod hd_cover;
 #[cfg(target_os = "linux")]
 mod linux;
 mod live2d;
