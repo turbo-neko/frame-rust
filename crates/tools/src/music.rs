@@ -235,6 +235,342 @@ fn resolve_music_config(
     )
 }
 
+#[cfg(windows)]
+const HD_FALLBACK_TIMEOUT: Duration = Duration::from_millis(4000);
+#[cfg(windows)]
+const EMPTY_TRACK_GRACE: Duration = Duration::from_millis(600);
+
+#[cfg(windows)]
+struct PendingHd {
+    track_key: String,
+    smtc_bytes: Option<std::sync::Arc<[u8]>>,
+    started_at: Instant,
+    timed_out: bool,
+}
+
+#[cfg(windows)]
+struct HdCoverState {
+    resolver: crate::hd_cover::HdCoverResolver,
+    track_key: String,
+    /// Active art override for the current track: `(key, bytes, is_hd)`.
+    /// When `is_hd` is `false`, a late HD result can still upgrade it seamlessly.
+    override_art: Option<(String, std::sync::Arc<[u8]>, bool)>,
+    pending_hd: Option<PendingHd>,
+    empty_track_since: Option<Instant>,
+    artless_miss_since: Option<Instant>,
+    has_shown_art: bool,
+    effective_thumb_rev: u64,
+    last_smtc_thumb_rev: u64,
+    enabled: bool,
+}
+
+#[cfg(windows)]
+impl HdCoverState {
+    fn new(enabled: bool, on_ready: Option<std::sync::Arc<dyn Fn() + Send + Sync>>) -> Self {
+        Self {
+            resolver: crate::hd_cover::HdCoverResolver::new_with_wake(on_ready),
+            track_key: String::new(),
+            override_art: None,
+            pending_hd: None,
+            empty_track_since: None,
+            artless_miss_since: None,
+            has_shown_art: false,
+            effective_thumb_rev: 0,
+            last_smtc_thumb_rev: 0,
+            enabled,
+        }
+    }
+
+    fn apply_to(
+        &mut self,
+        bundle: &mut MusicRenderBundle,
+        mut snap: frame_audio::MediaMetadataSnapshot,
+    ) {
+        let smtc_thumb_changed = snap.thumbnail_rev != self.last_smtc_thumb_rev;
+        if smtc_thumb_changed {
+            self.last_smtc_thumb_rev = snap.thumbnail_rev;
+        }
+
+        // Ignore brief empty-metadata glitches emitted by browsers mid-track-switch so neither
+        // the track title nor the album cover flashes to the idle vinyl disc.
+        if !snap.has_track_info() {
+            if self.has_shown_art {
+                let since = self.empty_track_since.get_or_insert_with(Instant::now);
+                if since.elapsed() < EMPTY_TRACK_GRACE {
+                    return;
+                }
+            }
+            self.empty_track_since = None;
+            self.artless_miss_since = None;
+            self.pending_hd = None;
+            self.override_art = None;
+            self.track_key.clear();
+            self.has_shown_art = false;
+            if smtc_thumb_changed {
+                self.effective_thumb_rev = self.effective_thumb_rev.wrapping_add(1);
+            }
+            snap.thumbnail_rev = self.effective_thumb_rev;
+            bundle.renderer.update_media(&bundle.gpu, snap);
+            return;
+        }
+        self.empty_track_since = None;
+
+        let key = format!(
+            "{}|{}|{}",
+            snap.title.trim().to_lowercase(),
+            snap.artist.trim().to_lowercase(),
+            snap.album_title.trim().to_lowercase()
+        );
+        let track_changed = key != self.track_key;
+        if track_changed {
+            self.track_key = key.clone();
+            self.override_art = None;
+            self.pending_hd = None;
+            self.artless_miss_since = None;
+        }
+
+        if self.enabled && !snap.title.trim().is_empty() {
+            if let Some((ref ov_key, ref ov_bytes, _is_hd)) = self.override_art
+                && ov_key == &key
+            {
+                self.has_shown_art = true;
+                snap.thumbnail_bytes = Some(std::sync::Arc::clone(ov_bytes));
+                snap.thumbnail_rev = self.effective_thumb_rev;
+            } else {
+                let short_side = snap
+                    .cover
+                    .as_ref()
+                    .map(|c| c.width.min(c.height))
+                    .unwrap_or(0);
+                if short_side < 480 {
+                    let req = crate::hd_cover::HdCoverRequest {
+                        track_key: key.clone(),
+                        source_app_id: snap.source_app_id.clone(),
+                        title: snap.title.clone(),
+                        artist: snap.artist.clone(),
+                        album: snap.album_title.clone(),
+                        duration_sec: snap.duration_sec,
+                    };
+                    match self.resolver.request_or_cached(req) {
+                        crate::hd_cover::LookupOutcome::Hit(hd_bytes) => {
+                            // Instant RAM or disk cache hit: straight A (sharp) -> B (HD sharp).
+                            self.pending_hd = None;
+                            self.artless_miss_since = None;
+                            self.has_shown_art = true;
+                            self.override_art =
+                                Some((key, std::sync::Arc::clone(&hd_bytes), true));
+                            self.effective_thumb_rev = self.effective_thumb_rev.wrapping_add(1);
+                            snap.thumbnail_bytes = Some(hd_bytes);
+                            snap.thumbnail_rev = self.effective_thumb_rev;
+                        }
+                        crate::hd_cover::LookupOutcome::Pending => {
+                            self.artless_miss_since = None;
+                            // Keep the previous sharp cover displayed (zero blurry 1s preview and
+                            // zero spinning vinyl blink) while fetching HD art in the background.
+                            // Title, artist, duration, and playback state still update immediately.
+                            if let Some(ref mut pending) = self.pending_hd
+                                && pending.track_key == key
+                            {
+                                if smtc_thumb_changed {
+                                    pending.smtc_bytes = snap.thumbnail_bytes.clone();
+                                    if pending.timed_out
+                                        && let Some(ref bytes) = snap.thumbnail_bytes
+                                    {
+                                        self.has_shown_art = true;
+                                        self.override_art =
+                                            Some((key, std::sync::Arc::clone(bytes), false));
+                                        self.effective_thumb_rev =
+                                            self.effective_thumb_rev.wrapping_add(1);
+                                        snap.thumbnail_rev = self.effective_thumb_rev;
+                                        bundle.renderer.update_media(&bundle.gpu, snap);
+                                        return;
+                                    }
+                                }
+                            } else {
+                                // Only seed `smtc_bytes` on a track change when SMTC actually
+                                // delivered a fresh thumbnail; avoids carrying over track A's cover.
+                                let fresh_smtc = if !track_changed || smtc_thumb_changed {
+                                    snap.thumbnail_bytes.clone()
+                                } else {
+                                    None
+                                };
+                                self.pending_hd = Some(PendingHd {
+                                    track_key: key,
+                                    smtc_bytes: fresh_smtc,
+                                    started_at: Instant::now(),
+                                    timed_out: false,
+                                });
+                            }
+                            // Preserve `effective_thumb_rev` so MusicRenderer keeps the sharp cover.
+                            snap.thumbnail_bytes = None;
+                            snap.thumbnail_rev = self.effective_thumb_rev;
+                        }
+                        crate::hd_cover::LookupOutcome::Miss => {
+                            self.pending_hd = None;
+                            if let Some(ref bytes) = snap.thumbnail_bytes {
+                                self.artless_miss_since = None;
+                                self.has_shown_art = true;
+                                self.override_art = Some((key, std::sync::Arc::clone(bytes), false));
+                                if track_changed || smtc_thumb_changed {
+                                    self.effective_thumb_rev =
+                                        self.effective_thumb_rev.wrapping_add(1);
+                                }
+                                snap.thumbnail_rev = self.effective_thumb_rev;
+                            } else if self.has_shown_art {
+                                // Still no SMTC art on a known miss; keep previous art briefly
+                                // while SMTC retries (~640ms), then release to vinyl cleanly.
+                                let since =
+                                    self.artless_miss_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() >= Duration::from_millis(800) {
+                                    self.artless_miss_since = None;
+                                    self.has_shown_art = false;
+                                    self.effective_thumb_rev =
+                                        self.effective_thumb_rev.wrapping_add(1);
+                                }
+                                snap.thumbnail_rev = self.effective_thumb_rev;
+                            } else {
+                                self.artless_miss_since = None;
+                                if track_changed || smtc_thumb_changed {
+                                    self.effective_thumb_rev =
+                                        self.effective_thumb_rev.wrapping_add(1);
+                                }
+                                snap.thumbnail_rev = self.effective_thumb_rev;
+                            }
+                        }
+                    }
+                } else {
+                    // Player already gave us high-res artwork (>= 480px short side).
+                    self.pending_hd = None;
+                    self.has_shown_art = true;
+                    if let Some(ref bytes) = snap.thumbnail_bytes {
+                        self.override_art = Some((key, std::sync::Arc::clone(bytes), true));
+                    }
+                    if track_changed || smtc_thumb_changed {
+                        self.effective_thumb_rev = self.effective_thumb_rev.wrapping_add(1);
+                    }
+                    snap.thumbnail_rev = self.effective_thumb_rev;
+                }
+            }
+        } else {
+            self.pending_hd = None;
+            self.has_shown_art = snap.thumbnail_bytes.is_some();
+            if track_changed || smtc_thumb_changed {
+                self.effective_thumb_rev = self.effective_thumb_rev.wrapping_add(1);
+            }
+            snap.thumbnail_rev = self.effective_thumb_rev;
+        }
+        bundle.renderer.update_media(&bundle.gpu, snap);
+    }
+
+    fn poll_and_apply(
+        &mut self,
+        bundle: &mut MusicRenderBundle,
+        smtc_monitor: &SmtcMediaMonitor,
+    ) {
+        if let Some(since) = self.empty_track_since
+            && since.elapsed() >= EMPTY_TRACK_GRACE
+        {
+            self.empty_track_since = None;
+            let mut snap = smtc_monitor.latest();
+            if !snap.has_track_info() {
+                self.pending_hd = None;
+                self.artless_miss_since = None;
+                self.override_art = None;
+                self.track_key.clear();
+                self.has_shown_art = false;
+                self.effective_thumb_rev = self.effective_thumb_rev.wrapping_add(1);
+                snap.thumbnail_rev = self.effective_thumb_rev;
+                bundle.renderer.update_media(&bundle.gpu, snap);
+            }
+        }
+
+        for hd_res in self.resolver.poll_ready() {
+            if hd_res.cancelled || hd_res.track_key != self.track_key {
+                continue;
+            }
+            if let Some(bytes) = hd_res.bytes {
+                println!(
+                    "HD album cover loaded for '{}' ({} bytes)",
+                    hd_res.track_key,
+                    bytes.len()
+                );
+                self.pending_hd = None;
+                self.has_shown_art = true;
+                self.override_art = Some((hd_res.track_key, std::sync::Arc::clone(&bytes), true));
+                self.effective_thumb_rev = self.effective_thumb_rev.wrapping_add(1);
+                let mut snap = smtc_monitor.latest();
+                snap.thumbnail_bytes = Some(bytes);
+                snap.thumbnail_rev = self.effective_thumb_rev;
+                bundle.renderer.update_media(&bundle.gpu, snap);
+            } else if let Some(pending) = self.pending_hd.take()
+                && !pending.timed_out
+            {
+                // HD lookup genuinely missed (or skipped non-music): fall back to SMTC artwork
+                // (or vinyl only if SMTC also has no real image).
+                let mut snap = smtc_monitor.latest();
+                let fallback = snap.thumbnail_bytes.clone().or(pending.smtc_bytes);
+                if let Some(ref bytes) = fallback {
+                    self.has_shown_art = true;
+                    self.override_art =
+                        Some((pending.track_key, std::sync::Arc::clone(bytes), false));
+                } else {
+                    self.has_shown_art = false;
+                }
+                self.effective_thumb_rev = self.effective_thumb_rev.wrapping_add(1);
+                snap.thumbnail_bytes = fallback;
+                snap.thumbnail_rev = self.effective_thumb_rev;
+                bundle.renderer.update_media(&bundle.gpu, snap);
+            }
+        }
+
+        if let Some(since) = self.artless_miss_since
+            && since.elapsed() >= Duration::from_millis(800)
+        {
+            self.artless_miss_since = None;
+            let mut snap = smtc_monitor.latest();
+            if let Some(ref bytes) = snap.thumbnail_bytes {
+                self.has_shown_art = true;
+                self.override_art = Some((
+                    self.track_key.clone(),
+                    std::sync::Arc::clone(bytes),
+                    false,
+                ));
+            } else {
+                self.has_shown_art = false;
+            }
+            self.effective_thumb_rev = self.effective_thumb_rev.wrapping_add(1);
+            snap.thumbnail_rev = self.effective_thumb_rev;
+            bundle.renderer.update_media(&bundle.gpu, snap);
+        }
+
+        // Safety deadline: if the network stalls past HD_FALLBACK_TIMEOUT, show the SMTC cover
+        // temporarily while still allowing a late HD result to upgrade it seamlessly.
+        if let Some(ref mut pending) = self.pending_hd
+            && !pending.timed_out
+            && pending.track_key == self.track_key
+            && pending.started_at.elapsed() >= HD_FALLBACK_TIMEOUT
+        {
+            pending.timed_out = true;
+            let mut snap = smtc_monitor.latest();
+            let fallback = snap.thumbnail_bytes.clone().or_else(|| pending.smtc_bytes.clone());
+            if let Some(ref bytes) = fallback {
+                self.has_shown_art = true;
+                self.override_art = Some((
+                    pending.track_key.clone(),
+                    std::sync::Arc::clone(bytes),
+                    false,
+                ));
+            } else {
+                self.has_shown_art = false;
+            }
+            self.effective_thumb_rev = self.effective_thumb_rev.wrapping_add(1);
+            snap.thumbnail_bytes = fallback;
+            snap.thumbnail_rev = self.effective_thumb_rev;
+            bundle.renderer.update_media(&bundle.gpu, snap);
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum RepeatAction {
     None,
@@ -461,12 +797,26 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             ),
         exclude_browsers,
     );
+    #[cfg(windows)]
+    let wake_cb = host.wake_callback();
+    #[cfg(windows)]
+    smtc_monitor.set_on_change(std::sync::Arc::clone(&wake_cb));
     // Do not start WASAPI loopback capture at all when the visualizer is disabled.
     let mut audio_capture = render_cfg
         .visualizer_enabled
         .then(WasapiLoopbackCapture::start);
+    let mut audio_is_paused = false;
     let mut media_rev = 0u64;
     let mut timeline_rev = 0u64;
+    #[cfg(windows)]
+    let mut hd_state = HdCoverState::new(
+        render_cfg.show_album_art
+            || matches!(
+                render_cfg.backdrop,
+                MusicBackdropStyle::Blur | MusicBackdropStyle::Gradient
+            ),
+        Some(wake_cb),
+    );
 
     let mut tray = if !no_tray {
         SystemTrayIcon::new("frame-rust — Now Playing").ok()
@@ -499,13 +849,13 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
 
     // Sync initial snapshot before revealing so frame 1 already displays current track/artwork.
     if let Some(ref mut bundle) = bundle_opt {
-        if let Some(snap) = smtc_monitor.snapshot_if_changed(&mut media_rev) {
-            bundle.renderer.update_media(&bundle.gpu, snap);
-        } else {
-            bundle
-                .renderer
-                .update_media(&bundle.gpu, smtc_monitor.latest());
-        }
+        let initial_snap = smtc_monitor
+            .snapshot_if_changed(&mut media_rev)
+            .unwrap_or_else(|| smtc_monitor.latest());
+        #[cfg(windows)]
+        hd_state.apply_to(bundle, initial_snap);
+        #[cfg(not(windows))]
+        bundle.renderer.update_media(&bundle.gpu, initial_snap);
     }
 
     let ready_event = parse_str_flag(args, "--ready-event");
@@ -573,6 +923,9 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                                 &settings.music,
                             )?;
                             fresh.renderer.set_repeat_enabled(repeat.is_enabled());
+                            #[cfg(windows)]
+                            hd_state.apply_to(&mut fresh, smtc_monitor.latest());
+                            #[cfg(not(windows))]
                             fresh
                                 .renderer
                                 .update_media(&fresh.gpu, smtc_monitor.latest());
@@ -602,6 +955,9 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                     bundle.surfaces.remove(lost);
                 }
                 bundle.sync_with_host(&host)?;
+                #[cfg(windows)]
+                hd_state.apply_to(bundle, smtc_monitor.latest());
+                #[cfg(not(windows))]
                 bundle
                     .renderer
                     .update_media(&bundle.gpu, smtc_monitor.latest());
@@ -614,7 +970,10 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             if all_paused && windows_revealed && unpainted.is_empty() {
                 if !was_all_paused {
                     was_all_paused = true;
-                    if let Some(ref audio) = audio_capture {
+                    if let Some(ref audio) = audio_capture
+                        && !audio_is_paused
+                    {
+                        audio_is_paused = true;
                         audio.set_paused(true);
                     }
                     if let Some(ref bundle) = bundle_opt {
@@ -628,9 +987,6 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             }
             if was_all_paused {
                 was_all_paused = false;
-                if let Some(ref audio) = audio_capture {
-                    audio.set_paused(false);
-                }
                 // Discard mouse clicks made inside fullscreen games/apps while paused.
                 let _ = host.take_raw_left_button_events();
                 let (down, _) = host.poll_left_mouse_button();
@@ -643,6 +999,9 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
 
             // Pull SMTC updates with lock-free revision gating (single lock/clone per update).
             if let Some(snap) = smtc_monitor.snapshot_if_changed(&mut media_rev) {
+                #[cfg(windows)]
+                hd_state.apply_to(bundle, snap);
+                #[cfg(not(windows))]
                 bundle.renderer.update_media(&bundle.gpu, snap);
                 let _ = smtc_monitor.timeline_if_changed(&mut timeline_rev);
             } else if smtc_monitor
@@ -650,11 +1009,25 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                 .is_some()
             {
                 let latest = smtc_monitor.latest();
+                #[cfg(windows)]
+                hd_state.apply_to(bundle, latest);
+                #[cfg(not(windows))]
                 bundle.renderer.update_media(&bundle.gpu, latest);
             }
+            #[cfg(windows)]
+            hd_state.poll_and_apply(bundle, &smtc_monitor);
 
+            // Pause WASAPI loopback capture when IDLE or paused (zero background FFT CPU),
+            // and resume instantly when playback starts.
             if let Some(ref audio) = audio_capture {
-                bundle.renderer.update_spectrum(audio.snapshot());
+                let want_audio_paused = !bundle.renderer.is_playing();
+                if want_audio_paused != audio_is_paused {
+                    audio_is_paused = want_audio_paused;
+                    audio.set_paused(want_audio_paused);
+                }
+                if !want_audio_paused {
+                    bundle.renderer.update_spectrum(audio.snapshot());
+                }
             }
 
             // Lightweight desktop transport button hover & click hit-testing (zero extra threads).
@@ -692,7 +1065,8 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                     );
                 }
                 bundle.renderer.set_hovered_control(hovered);
-                if clicked && let Some(btn) = hovered {
+                // Keep hover feedback active in IDLE, but ignore clicks and emit no commands.
+                if clicked && bundle.renderer.has_track_info() && let Some(btn) = hovered {
                     match btn {
                         MusicControlButton::Previous => {
                             if repeat.cancel_on_manual_skip() {
@@ -703,6 +1077,14 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                             smtc_monitor.send_transport(MediaTransportCommand::Previous);
                         }
                         MusicControlButton::PlayPause => {
+                            let next_playing = !bundle.renderer.is_playing();
+                            bundle.renderer.set_optimistic_playing(next_playing);
+                            if let Some(ref audio) = audio_capture
+                                && audio_is_paused == next_playing
+                            {
+                                audio_is_paused = !next_playing;
+                                audio.set_paused(!next_playing);
+                            }
                             smtc_monitor.send_transport(MediaTransportCommand::PlayPause);
                         }
                         MusicControlButton::Next => {
@@ -717,7 +1099,8 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                             let snap = smtc_monitor.latest();
                             let enabled = repeat.toggle(&snap, Instant::now());
                             bundle.renderer.set_repeat_enabled(enabled);
-                            smtc_monitor.send_transport(MediaTransportCommand::SetRepeat(enabled));
+                            smtc_monitor
+                                .send_transport(MediaTransportCommand::SetRepeat(enabled));
                         }
                     }
                 }
@@ -850,6 +1233,9 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             drop(bundle_opt.take());
             let mut fresh = MusicRenderBundle::build(&host, gpu_cfg, render_cfg, &settings.music)?;
             fresh.renderer.set_repeat_enabled(repeat.is_enabled());
+            #[cfg(windows)]
+            hd_state.apply_to(&mut fresh, smtc_monitor.latest());
+            #[cfg(not(windows))]
             fresh
                 .renderer
                 .update_media(&fresh.gpu, smtc_monitor.latest());

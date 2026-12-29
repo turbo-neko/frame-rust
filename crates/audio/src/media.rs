@@ -11,7 +11,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use windows::Foundation::{AsyncStatus, IAsyncOperation};
+use windows::Foundation::{AsyncStatus, IAsyncOperation, TypedEventHandler};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession, GlobalSystemMediaTransportControlsSessionManager,
     GlobalSystemMediaTransportControlsSessionMediaProperties,
@@ -29,8 +29,8 @@ pub use crate::media_types::{
 /// Hard ceiling on SMTC thumbnail payloads (4 MiB) to bound memory usage.
 const MAX_THUMBNAIL_BYTES: u64 = 4 * 1024 * 1024;
 /// Number of extra poll ticks to retry reading artwork when an app updates its title before
-/// publishing the matching cover thumbnail.
-const MAX_THUMBNAIL_RETRIES: u8 = 3;
+/// publishing the matching cover thumbnail (or temporarily exposes its browser icon).
+const MAX_THUMBNAIL_RETRIES: u8 = 8;
 /// Bounded timeout for WinRT async metadata/manager calls so a stalled player cannot hang exit.
 const SMTC_OP_TIMEOUT: Duration = Duration::from_secs(3);
 /// Bounded timeout for WinRT thumbnail stream operations.
@@ -75,10 +75,13 @@ impl Drop for ComMtaGuard {
     }
 }
 
+type WakeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Background Windows SMTC monitor with lock-free revision-gated snapshots and timeline tracking.
 pub struct SmtcMediaMonitor {
     stop_flag: Arc<AtomicBool>,
-    wake: Arc<(Mutex<()>, Condvar)>,
+    wake: Arc<(Mutex<bool>, Condvar)>,
+    on_change: Arc<Mutex<Option<WakeCallback>>>,
     revision: Arc<AtomicU64>,
     timeline_revision: Arc<AtomicU64>,
     shared: Arc<Mutex<SharedMediaState>>,
@@ -103,7 +106,8 @@ impl SmtcMediaMonitor {
         exclude_browsers: bool,
     ) -> Self {
         let stop_flag = Arc::new(AtomicBool::new(false));
-        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let wake = Arc::new((Mutex::new(false), Condvar::new()));
+        let on_change: Arc<Mutex<Option<WakeCallback>>> = Arc::new(Mutex::new(None));
         let revision = Arc::new(AtomicU64::new(0));
         let timeline_revision = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Mutex::new(SharedMediaState::default()));
@@ -111,6 +115,7 @@ impl SmtcMediaMonitor {
 
         let stop_bg = Arc::clone(&stop_flag);
         let wake_bg = Arc::clone(&wake);
+        let on_change_bg = Arc::clone(&on_change);
         let rev_bg = Arc::clone(&revision);
         let tl_rev_bg = Arc::clone(&timeline_revision);
         let shared_bg = Arc::clone(&shared);
@@ -122,6 +127,7 @@ impl SmtcMediaMonitor {
                 smtc_worker_loop(
                     &stop_bg,
                     &wake_bg,
+                    &on_change_bg,
                     &rev_bg,
                     &tl_rev_bg,
                     &shared_bg,
@@ -136,11 +142,20 @@ impl SmtcMediaMonitor {
         Self {
             stop_flag,
             wake,
+            on_change,
             revision,
             timeline_revision,
             shared,
             cmd_queue,
             thread,
+        }
+    }
+
+    /// Registers a lightweight callback fired when metadata, playback state, or a seek jump
+    /// updates so the wallpaper render loop wakes immediately instead of waiting for a poll sleep.
+    pub fn set_on_change(&self, cb: WakeCallback) {
+        if let Ok(mut guard) = self.on_change.lock() {
+            *guard = Some(cb);
         }
     }
 
@@ -152,10 +167,7 @@ impl SmtcMediaMonitor {
         {
             q.push_back(cmd);
         }
-        let (lock, cvar) = &*self.wake;
-        if let Ok(_g) = lock.lock() {
-            cvar.notify_all();
-        }
+        notify_wake(&self.wake);
     }
 
     /// Returns a cloned snapshot ONLY when metadata or playback state has changed since `last_rev`.
@@ -200,10 +212,7 @@ impl SmtcMediaMonitor {
     /// Stops the background SMTC monitor thread cleanly.
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
-        let (lock, cvar) = &*self.wake;
-        if let Ok(_g) = lock.lock() {
-            cvar.notify_all();
-        }
+        notify_wake(&self.wake);
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
         }
@@ -277,7 +286,8 @@ fn await_async_op<T>(op: IAsyncOperation<T>, timeout: Duration, stop_flag: &Atom
 where
     T: windows::core::RuntimeType + 'static,
 {
-    let deadline = Instant::now() + timeout;
+    let started = Instant::now();
+    let deadline = started + timeout;
     loop {
         if stop_flag.load(Ordering::Acquire) {
             let _ = op.Cancel();
@@ -286,13 +296,93 @@ where
         match op.Status() {
             Ok(AsyncStatus::Completed) => return op.GetResults().ok(),
             Ok(AsyncStatus::Started) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
                     let _ = op.Cancel();
                     return None;
                 }
-                thread::sleep(Duration::from_millis(10));
+                let elapsed = now.saturating_duration_since(started);
+                let sleep_for = if elapsed < Duration::from_millis(20) {
+                    Duration::from_millis(1)
+                } else if elapsed < Duration::from_millis(100) {
+                    Duration::from_millis(3)
+                } else {
+                    Duration::from_millis(10)
+                };
+                thread::sleep(sleep_for);
             }
             _ => return None,
+        }
+    }
+}
+
+fn notify_wake(wake: &(Mutex<bool>, Condvar)) {
+    let (lock, cvar) = wake;
+    if let Ok(mut woken) = lock.lock() {
+        *woken = true;
+        cvar.notify_all();
+    }
+}
+
+struct SessionEventSubscription {
+    session: GlobalSystemMediaTransportControlsSession,
+    app_id: String,
+    playback_tok: Option<i64>,
+    media_tok: Option<i64>,
+    timeline_tok: Option<i64>,
+}
+
+impl SessionEventSubscription {
+    fn attach(
+        session: GlobalSystemMediaTransportControlsSession,
+        app_id: String,
+        wake: &Arc<(Mutex<bool>, Condvar)>,
+    ) -> Self {
+        let w1 = Arc::clone(wake);
+        let playback_tok = session
+            .PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+                notify_wake(&w1);
+                Ok(())
+            }))
+            .ok();
+        let w2 = Arc::clone(wake);
+        let media_tok = session
+            .MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                notify_wake(&w2);
+                Ok(())
+            }))
+            .ok();
+        let w3 = Arc::clone(wake);
+        let timeline_tok = session
+            .TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+                notify_wake(&w3);
+                Ok(())
+            }))
+            .ok();
+        Self {
+            session,
+            app_id,
+            playback_tok,
+            media_tok,
+            timeline_tok,
+        }
+    }
+
+    fn has_any(&self) -> bool {
+        self.playback_tok.is_some() || self.media_tok.is_some()
+    }
+}
+
+impl Drop for SessionEventSubscription {
+    fn drop(&mut self) {
+        if let Some(tok) = self.playback_tok.take() {
+            let _ = self.session.RemovePlaybackInfoChanged(tok);
+        }
+        if let Some(tok) = self.media_tok.take() {
+            let _ = self.session.RemoveMediaPropertiesChanged(tok);
+        }
+        if let Some(tok) = self.timeline_tok.take() {
+            let _ = self.session.RemoveTimelinePropertiesChanged(tok);
         }
     }
 }
@@ -300,7 +390,8 @@ where
 #[allow(clippy::too_many_arguments)]
 fn smtc_worker_loop(
     stop_flag: &AtomicBool,
-    wake: &(Mutex<()>, Condvar),
+    wake: &Arc<(Mutex<bool>, Condvar)>,
+    on_change: &Mutex<Option<WakeCallback>>,
     revision: &AtomicU64,
     timeline_revision: &AtomicU64,
     shared: &Mutex<SharedMediaState>,
@@ -311,6 +402,9 @@ fn smtc_worker_loop(
 ) {
     let _com = ComMtaGuard::enter();
     let mut manager = request_smtc_manager(stop_flag);
+    let session_dirty = Arc::new(AtomicBool::new(true));
+    let mut mgr_tok: Option<i64> = None;
+    let mut session_sub: Option<SessionEventSubscription> = None;
     let mut last_sent = MediaMetadataSnapshot::default();
     let mut spotify = spotify::TitleFallback::default();
     let mut art_cache = ArtworkCache::default();
@@ -318,8 +412,28 @@ fn smtc_worker_loop(
     let mut initialized = false;
 
     while !stop_flag.load(Ordering::Acquire) {
+        // Clear any previous wake signal BEFORE querying SMTC so a WinRT push event firing
+        // mid-query sets `woken = true` and prevents sleeping through the new state.
+        if let Ok(mut woken) = wake.0.lock() {
+            *woken = false;
+        }
         if manager.is_none() {
             manager = request_smtc_manager(stop_flag);
+            mgr_tok = None;
+            session_dirty.store(true, Ordering::Release);
+        }
+        if mgr_tok.is_none()
+            && let Some(ref mgr) = manager
+        {
+            let w_mgr = Arc::clone(wake);
+            let dirty_mgr = Arc::clone(&session_dirty);
+            mgr_tok = mgr
+                .CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+                    dirty_mgr.store(true, Ordering::Release);
+                    notify_wake(&w_mgr);
+                    Ok(())
+                }))
+                .ok();
         }
 
         // Process any queued desktop transport button clicks immediately before polling state.
@@ -333,7 +447,7 @@ fn smtc_worker_loop(
             }
         }
 
-        let mut snap = manager
+        let (mut snap, active_session) = manager
             .as_ref()
             .map(|m| {
                 query_current_media(
@@ -348,11 +462,28 @@ fn smtc_worker_loop(
             })
             .unwrap_or_else(|| {
                 art_cache.clear();
-                MediaMetadataSnapshot {
-                    thumbnail_rev: art_cache.rev,
-                    ..MediaMetadataSnapshot::default()
-                }
+                (
+                    MediaMetadataSnapshot {
+                        thumbnail_rev: art_cache.rev,
+                        ..MediaMetadataSnapshot::default()
+                    },
+                    None,
+                )
             });
+
+        // Subscribe to WinRT push events on the active session for near-instant (<10ms) updates.
+        let need_resub = session_dirty.swap(false, Ordering::AcqRel)
+            || match (&session_sub, &active_session) {
+                (Some(sub), Some(_)) => sub.app_id != snap.source_app_id,
+                (None, Some(_)) | (Some(_), None) => true,
+                (None, None) => false,
+            };
+        if need_resub {
+            session_sub = active_session.map(|sess| {
+                SessionEventSubscription::attach(sess, snap.source_app_id.clone(), wake)
+            });
+        }
+
         let now = Instant::now();
         if snap.thumbnail_rev != last_sent.thumbnail_rev {
             let image = snap.thumbnail_bytes.as_deref();
@@ -365,6 +496,8 @@ fn smtc_worker_loop(
         let title_changed = spotify.update(&last_sent, &snap, now, spotify::window_caption);
         let meta_changed =
             !initialized || title_changed || snap.metadata_or_state_differs(&last_sent);
+        let pos_jumped = (snap.position_sec - last_sent.position_sec).abs() >= 0.75
+            || (snap.duration_sec - last_sent.duration_sec).abs() >= 0.5;
         let timeline_changed = !initialized
             || (snap.position_sec - last_sent.position_sec).abs() >= 0.05
             || (snap.duration_sec - last_sent.duration_sec).abs() >= 0.05
@@ -385,20 +518,40 @@ fn smtc_worker_loop(
             if timeline_changed {
                 timeline_revision.fetch_add(1, Ordering::Release);
             }
+            if (meta_changed || pos_jumped)
+                && let Some(cb) = on_change.lock().ok().and_then(|g| g.clone())
+            {
+                cb();
+            }
         }
 
-        let poll_ms = if last_sent.state == MediaPlaybackState::Playing {
-            300
+        let events_active =
+            mgr_tok.is_some() && session_sub.as_ref().is_some_and(SessionEventSubscription::has_any);
+        let poll_ms = if art_cache.awaiting_new_art {
+            80
+        } else if events_active {
+            if last_sent.state == MediaPlaybackState::Playing {
+                500
+            } else {
+                1000
+            }
+        } else if last_sent.state == MediaPlaybackState::Playing {
+            100
         } else {
-            750
+            250
         };
-        let (lock, cvar) = wake;
+        let (lock, cvar) = &**wake;
         if let Ok(guard) = lock.lock() {
             let has_pending_cmd = cmd_queue.lock().is_ok_and(|q| !q.is_empty());
-            if !stop_flag.load(Ordering::Acquire) && !has_pending_cmd {
+            if !*guard && !stop_flag.load(Ordering::Acquire) && !has_pending_cmd {
                 let _ = cvar.wait_timeout(guard, Duration::from_millis(poll_ms));
             }
         }
+    }
+
+    drop(session_sub);
+    if let (Some(tok), Some(mgr)) = (mgr_tok, manager) {
+        let _ = mgr.RemoveCurrentSessionChanged(tok);
     }
 }
 
@@ -584,15 +737,21 @@ fn query_current_media(
     prev: &MediaMetadataSnapshot,
     art_cache: &mut ArtworkCache,
     stop_flag: &AtomicBool,
-) -> MediaMetadataSnapshot {
+) -> (
+    MediaMetadataSnapshot,
+    Option<GlobalSystemMediaTransportControlsSession>,
+) {
     let Some((session, state, source_app_id)) =
         select_active_session(manager, source_filter, exclude_browsers)
     else {
         art_cache.clear();
-        return MediaMetadataSnapshot {
-            thumbnail_rev: art_cache.rev,
-            ..MediaMetadataSnapshot::default()
-        };
+        return (
+            MediaMetadataSnapshot {
+                thumbnail_rev: art_cache.rev,
+                ..MediaMetadataSnapshot::default()
+            },
+            None,
+        );
     };
 
     let (position_sec, duration_sec) = query_timeline_sec(&session, state);
@@ -636,14 +795,15 @@ fn query_current_media(
         if art_cache.needs_fetch(snap.has_track_info(), same_track) {
             let next_bytes = props
                 .as_ref()
-                .and_then(|p| read_thumbnail_bytes(p, stop_flag));
+                .and_then(|p| read_thumbnail_bytes(p, stop_flag))
+                .filter(|bytes| !crate::cover::is_browser_app_icon(bytes, &snap.source_app_id));
             art_cache.apply_fetched(next_bytes);
         }
         snap.thumbnail_bytes = art_cache.bytes.clone();
         snap.thumbnail_rev = art_cache.rev;
     }
 
-    snap
+    (snap, Some(session))
 }
 
 #[cfg(test)]

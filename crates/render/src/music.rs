@@ -32,9 +32,9 @@ const PALETTE_SAMPLE_SIZE: u32 = 32;
 const MAX_ART_TEXTURE_SIZE: u32 = 1280;
 const BLUR_RADIUS: usize = 4;
 const BLUR_PASSES: usize = 2;
-const BG_CROSSFADE_SEC: f32 = 1.40;
-const ART_CROSSFADE_SEC: f32 = 0.45;
-const PALETTE_LERP_SEC: f32 = 1.40;
+const BG_CROSSFADE_SEC: f32 = 0.25;
+const ART_CROSSFADE_SEC: f32 = 0.12;
+const PALETTE_LERP_SEC: f32 = 0.25;
 
 const MUSIC_STAGE_WGSL: &str = include_str!("music_shader.wgsl");
 
@@ -439,6 +439,7 @@ pub struct MusicRenderer {
     last_step_at: Instant,
     hovered_control: Option<MusicControlButton>,
     repeat_enabled: bool,
+    optimistic_play: Option<(bool, Instant)>,
     needs_redraw: bool,
 }
 
@@ -684,6 +685,7 @@ impl MusicRenderer {
             last_step_at: now,
             hovered_control: None,
             repeat_enabled: false,
+            optimistic_play: None,
             needs_redraw: true,
         }
     }
@@ -719,8 +721,25 @@ impl MusicRenderer {
     }
 
     /// Updates active media metadata and swaps/blurs SMTC artwork strictly on `thumbnail_rev`.
-    pub fn update_media(&mut self, gpu: &GpuContext, snap: MediaMetadataSnapshot) {
+    pub fn update_media(&mut self, gpu: &GpuContext, mut snap: MediaMetadataSnapshot) {
         let now = Instant::now();
+        if !snap.has_track_info() {
+            self.optimistic_play = None;
+        } else if let Some((target_playing, until)) = self.optimistic_play {
+            let snap_playing = snap.state == MediaPlaybackState::Playing;
+            let track_changed = snap.title != self.media.title
+                || snap.artist != self.media.artist
+                || snap.album_title != self.media.album_title;
+            if snap_playing == target_playing || track_changed || now >= until {
+                self.optimistic_play = None;
+            } else {
+                snap.state = if target_playing {
+                    MediaPlaybackState::Playing
+                } else {
+                    MediaPlaybackState::Paused
+                };
+            }
+        }
         let meta_changed = snap.metadata_or_state_differs(&self.media);
         let pos_jumped = self.config.show_progress
             && ((snap.position_sec - self.extrapolated_position()).abs() >= 0.75
@@ -730,8 +749,13 @@ impl MusicRenderer {
             self.last_thumbnail_rev = snap.thumbnail_rev;
             self.apply_thumbnail(gpu, snap.thumbnail_bytes.as_deref(), &snap.source_app_id);
         }
+        let entering_idle = self.media.has_track_info() && !snap.has_track_info();
         self.media = snap;
         self.media_synced_at = now;
+        if entering_idle {
+            self.play_ease = 0.0;
+            self.physics = VizPhysics::default();
+        }
         if meta_changed || pos_jumped || thumb_changed {
             self.needs_redraw = true;
         }
@@ -739,7 +763,7 @@ impl MusicRenderer {
 
     /// Updates the current stereo FFT audio spectrum snapshot.
     pub fn update_spectrum(&mut self, snap: AudioSpectrumSnapshot) {
-        if !self.config.visualizer_enabled {
+        if !self.config.visualizer_enabled || !self.is_playing() {
             return;
         }
         // Only a change between silence and sound asks for a frame at once. While sound goes
@@ -780,25 +804,38 @@ impl MusicRenderer {
         }
     }
 
+    /// Applies an immediate optimistic play/pause state on click while SMTC catches up.
+    pub fn set_optimistic_playing(&mut self, playing: bool) {
+        if !self.media.has_track_info() {
+            return;
+        }
+        self.optimistic_play = Some((playing, Instant::now() + std::time::Duration::from_millis(350)));
+        self.media.state = if playing {
+            MediaPlaybackState::Playing
+        } else {
+            MediaPlaybackState::Paused
+        };
+        self.needs_redraw = true;
+    }
+
     /// Returns `true` when crossfades, ease-outs, living liquid-mesh, or active visualizer need
     /// smooth frame pacing.
     #[must_use]
     pub fn needs_continuous_redraw(&self) -> bool {
         let trans_active = self.transition_started.elapsed().as_secs_f32() < BG_CROSSFADE_SEC + 0.1;
-        let play_target = if self.media.state == MediaPlaybackState::Playing {
-            1.0
-        } else {
-            0.0
-        };
-        let ease_moving = (self.play_ease - play_target).abs() > 0.008;
-        // The bars follow the sound only while the track plays; other programs' sound must not
-        // keep a paused or idle wallpaper drawing.
+        let has_track = self.media.has_track_info();
+        let is_playing = has_track && self.media.state == MediaPlaybackState::Playing;
+        let play_target = if is_playing { 1.0 } else { 0.0 };
+        let ease_moving = has_track && (self.play_ease - play_target).abs() > 0.008;
+        // The bars follow the sound only while an active track plays; other programs' sound must
+        // not keep a paused or idle wallpaper drawing.
         let viz_active = self.config.visualizer_enabled
-            && ((self.is_playing() && !self.spectrum.is_silent()) || self.physics.peak_max > 0.005);
+            && ((is_playing && !self.spectrum.is_silent())
+                || (has_track && self.physics.peak_max > 0.005));
         // Only breathe continuously when the visualizer is enabled; with visualizer OFF, drop to
         // 1 Hz (for progress bar) or 0 FPS (paused/no progress) for minimal background GPU load.
         let mesh_breathing = self.config.visualizer_enabled
-            && self.media.state == MediaPlaybackState::Playing
+            && is_playing
             && matches!(
                 self.config.backdrop,
                 MusicBackdropStyle::Blur | MusicBackdropStyle::Gradient
@@ -806,10 +843,16 @@ impl MusicRenderer {
         trans_active || ease_moving || viz_active || mesh_breathing
     }
 
-    /// Returns `true` when playback is actively running.
+    /// Returns `true` when an active media track is present (not `IDLE`).
+    #[must_use]
+    pub fn has_track_info(&self) -> bool {
+        self.media.has_track_info()
+    }
+
+    /// Returns `true` when an active track is present and playback is running.
     #[must_use]
     pub fn is_playing(&self) -> bool {
-        self.media.state == MediaPlaybackState::Playing
+        self.media.has_track_info() && self.media.state == MediaPlaybackState::Playing
     }
 
     /// Returns `true` when a metadata, artwork, hover, or spectrum change requires an immediate redraw.
@@ -827,16 +870,25 @@ impl MusicRenderer {
             .clamp(0.001, 0.1);
         self.last_step_at = now;
 
+        let has_track = self.media.has_track_info();
+        if !has_track {
+            // Keep the IDLE vinyl disc, halo, and visualizer completely static.
+            self.play_ease = 0.0;
+            self.physics = VizPhysics::default();
+            return;
+        }
         let is_playing = self.media.state == MediaPlaybackState::Playing;
         let play_target = if is_playing { 1.0 } else { 0.0 };
-        let ease_rate = 1.0 - (1.0 - 0.11_f32).powf((dt * 60.0).clamp(0.25, 2.5));
+        let ease_rate = 1.0 - (1.0 - 0.28_f32).powf((dt * 60.0).clamp(0.25, 2.5));
         self.play_ease += (play_target - self.play_ease) * ease_rate;
         if (self.play_ease - play_target).abs() <= 0.004 {
             self.play_ease = play_target;
         }
-        // Integrate phase monotonically from dt so changing play_ease never reverses the disc.
-        self.disc_angle =
-            (self.disc_angle + 0.48 * self.play_ease * dt).rem_euclid(std::f32::consts::TAU);
+        // Only integrate vinyl angle while the placeholder disc can actually be visible.
+        if !self.has_art_curr || !self.has_art_prev {
+            self.disc_angle =
+                (self.disc_angle + 0.48 * self.play_ease * dt).rem_euclid(std::f32::consts::TAU);
+        }
 
         if self.config.visualizer_enabled {
             self.physics.step(&self.spectrum, is_playing, dt);
@@ -852,7 +904,7 @@ impl MusicRenderer {
         height: u32,
         time_sec: f32,
     ) {
-        let is_playing = self.media.state == MediaPlaybackState::Playing;
+        let is_playing = self.is_playing();
         let w = width.max(1);
         let h = height.max(1);
         let layout = compute_stage_layout(w, h, &self.config);
@@ -865,9 +917,9 @@ impl MusicRenderer {
         };
 
         let trans_sec = self.transition_started.elapsed().as_secs_f32();
-        let bg_fade = smoothstep01(trans_sec / BG_CROSSFADE_SEC);
-        let art_fade = smoothstep01(trans_sec / ART_CROSSFADE_SEC);
-        let pal_fade = smoothstep01(trans_sec / PALETTE_LERP_SEC);
+        let bg_fade = ease_out_cubic01(trans_sec / BG_CROSSFADE_SEC);
+        let art_fade = ease_out_cubic01(trans_sec / ART_CROSSFADE_SEC);
+        let pal_fade = ease_out_cubic01(trans_sec / PALETTE_LERP_SEC);
         let pal = self.palette_prev.lerp(self.palette_curr, pal_fade);
 
         let has_track = self.media.has_track_info();
@@ -1311,7 +1363,7 @@ fn format_track_lines(snap: &MediaMetadataSnapshot) -> (String, String, String) 
     if !snap.has_track_info() {
         return (
             "Waiting for music…".to_string(),
-            "Play a track on Spotify or Apple Music".to_string(),
+            "Play music in any supported app".to_string(),
             "IDLE".to_string(),
         );
     }
@@ -1329,7 +1381,7 @@ fn format_track_lines(snap: &MediaMetadataSnapshot) -> (String, String, String) 
     };
     let src = snap.friendly_source_name();
     let state_word = match snap.state {
-        MediaPlaybackState::Playing => "NOW PLAYING",
+        MediaPlaybackState::Playing => "PLAYING",
         MediaPlaybackState::Paused => "PAUSED",
         MediaPlaybackState::Stopped => "STOPPED",
     };
@@ -1865,9 +1917,9 @@ fn load_music_fonts() -> (Option<Font>, Option<Font>) {
     (reg, bold)
 }
 
-fn smoothstep01(x: f32) -> f32 {
-    let t = x.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+fn ease_out_cubic01(x: f32) -> f32 {
+    let u = 1.0 - x.clamp(0.0, 1.0);
+    1.0 - u * u * u
 }
 
 fn create_rgba_texture(
@@ -2120,7 +2172,7 @@ mod tests {
         let (t, a, badge) = format_track_lines(&single);
         assert_eq!(t, "Midnight City");
         assert_eq!(a, "M83");
-        assert_eq!(badge, "NOW PLAYING  ·  SPOTIFY");
+        assert_eq!(badge, "PLAYING  ·  SPOTIFY");
     }
 
     #[test]

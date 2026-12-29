@@ -341,6 +341,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let base_c = u.color_base.rgb;
     let avg_lum = u.color_base.w;
     let mid_c = u.color_mid.rgb;
+    let has_track = u.color_mid.w > 0.5;
     let acc_c = u.color_accent.rgb;
     let hi_c = u.color_highlight.rgb;
     let is_playing_raw = u.color_accent.w;
@@ -498,9 +499,9 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let e_l = sample_arr(u.spectrum_l, mapped_t, 54.0);
                 let e_r = sample_arr(u.spectrum_r, mapped_t, 54.0);
                 let raw_e = select(e_l, e_r, t >= 0.5);
-                let breath = 0.025 + 0.015 * sin(time_sec * 1.4 + t * 5.0);
-                let amp = clamp(mix(breath, max(raw_e, 0.02), play_ease), 0.0, 1.0);
-                let peak_v = clamp(sample_arr(u.peaks, mapped_t, 54.0) * play_ease, 0.0, 1.08);
+                let breath = select(0.025, 0.025 + 0.015 * sin(time_sec * 1.4 + t * 5.0), has_track);
+                let amp = select(0.025, clamp(mix(breath, max(raw_e, 0.02), play_ease), 0.0, 1.0), has_track);
+                let peak_v = select(0.0, clamp(sample_arr(u.peaks, mapped_t, 54.0) * play_ease, 0.0, 1.08), has_track);
                 let bar_w = max(2.2, cell_w * 0.46);
                 let half_r = bar_w * 0.5;
 
@@ -560,14 +561,15 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
                 let s_r = clamp(sample_arr(u.spectrum_r, mapped_x, 54.0), 0.0, 1.25);
                 let s_m = 0.5 * (s_l + s_r);
 
-                let breath = 0.055 + 0.02 * sin(time_sec * 1.1 + rel.x * 6.0);
-                let a1 = mix(breath, max(s_l, 0.10), play_ease) * env;
-                let a2 = mix(breath * 0.85, max(s_r, 0.08), play_ease) * env;
-                let a3 = mix(breath * 0.65, max(s_m, 0.06), play_ease) * env;
+                let ribbon_t = select(0.0, time_sec, has_track);
+                let breath = select(0.045, 0.055 + 0.02 * sin(ribbon_t * 1.1 + rel.x * 6.0), has_track);
+                let a1 = select(breath, mix(breath, max(s_l, 0.10), play_ease), has_track) * env;
+                let a2 = select(breath * 0.85, mix(breath * 0.85, max(s_r, 0.08), play_ease), has_track) * env;
+                let a3 = select(breath * 0.65, mix(breath * 0.65, max(s_m, 0.06), play_ease), has_track) * env;
 
-                let phase1 = rel.x * 11.5 - time_sec * 2.2;
-                let phase2 = rel.x * 9.0 + time_sec * 1.75 + 1.2;
-                let phase3 = rel.x * 14.5 - time_sec * 2.75 + 2.4;
+                let phase1 = rel.x * 11.5 - ribbon_t * 2.2;
+                let phase2 = rel.x * 9.0 + ribbon_t * 1.75 + 1.2;
+                let phase3 = rel.x * 14.5 - ribbon_t * 2.75 + 2.4;
 
                 let h1 = a1 * vh * 0.58 * (0.58 + 0.42 * sin(phase1));
                 let h2 = a2 * vh * 0.52 * (0.58 + 0.42 * cos(phase2));

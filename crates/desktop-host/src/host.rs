@@ -17,10 +17,10 @@ use windows::Win32::System::RemoteDesktop::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DEVICE_NOTIFY_WINDOW_HANDLE, DefWindowProcW, DispatchMessageW, GWLP_USERDATA,
     GetWindowLongPtrW, MSG, MWMO_INPUTAVAILABLE, MsgWaitForMultipleObjectsEx,
-    PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, QS_ALLINPUT, RegisterClassW,
+    PBT_POWERSETTINGCHANGE, PM_REMOVE, PeekMessageW, PostMessageW, QS_ALLINPUT, RegisterClassW,
     RegisterWindowMessageW, SetWindowLongPtrW, TranslateMessage, WM_DISPLAYCHANGE, WM_DPICHANGED,
-    WM_INPUT, WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
+    WM_INPUT, WM_NULL, WM_POWERBROADCAST, WM_QUIT, WM_WTSSESSION_CHANGE, WNDCLASSW,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_OVERLAPPED, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 use windows::core::{GUID, PCWSTR};
 
@@ -91,6 +91,7 @@ pub struct DesktopHost {
     monitors_cache: Vec<MonitorInfo>,
     moved_behind_icons: u32,
     observer_hwnd: OwnedHwnd,
+    wake_hwnd: Arc<AtomicUsize>,
     _observer_class: WindowClassGuard,
     _wts_guard: Option<WtsSessionNotifyGuard>,
     _power_guard: Option<PowerNotifyGuard>,
@@ -222,6 +223,7 @@ impl DesktopHost {
 
         let monitors_cache: Vec<MonitorInfo> =
             windows.iter().map(|w| w.monitor().clone()).collect();
+        let wake_hwnd = Arc::new(AtomicUsize::new(observer_hwnd.as_isize() as usize));
         let mut host = Self {
             config,
             target,
@@ -229,6 +231,7 @@ impl DesktopHost {
             monitors_cache,
             moved_behind_icons: 0,
             observer_hwnd,
+            wake_hwnd,
             _observer_class: observer_class,
             _wts_guard: wts_guard,
             _power_guard: power_guard,
@@ -352,6 +355,23 @@ impl DesktopHost {
         let downs = self.flags.raw_lbutton_downs.swap(0, Ordering::AcqRel);
         let ups = self.flags.raw_lbutton_ups.swap(0, Ordering::AcqRel);
         (downs, ups)
+    }
+
+    /// Returns a thread-safe closure that wakes [`Self::wait_for_events`] / [`Self::wait_for_frame`]
+    /// immediately from background threads (e.g. SMTC push events or HD artwork completion).
+    #[must_use]
+    pub fn wake_callback(&self) -> Arc<dyn Fn() + Send + Sync> {
+        let hwnd_cell = Arc::clone(&self.wake_hwnd);
+        Arc::new(move || {
+            let raw = hwnd_cell.load(Ordering::Acquire);
+            if raw != 0 {
+                // SAFETY: `wake_hwnd` is cleared to 0 in `DesktopHost::drop` before window teardown;
+                // `WM_NULL` is a no-op message that immediately wakes `MsgWaitForMultipleObjectsEx`.
+                unsafe {
+                    let _ = PostMessageW(Some(HWND(raw as *mut _)), WM_NULL, WPARAM(0), LPARAM(0));
+                }
+            }
+        })
     }
 
     /// Sleeps efficiently in the OS kernel until either a Win32 message arrives
@@ -611,6 +631,8 @@ impl DesktopHost {
 
 impl Drop for DesktopHost {
     fn drop(&mut self) {
+        // Disarm background wake callbacks before destroying `observer_hwnd`.
+        self.wake_hwnd.store(0, Ordering::Release);
         // Clear GWLP_USERDATA before destroying the observer window so `observer_wnd_proc`
         // cannot dereference `self.flags` during `WM_DESTROY`/`WM_NCDESTROY`.
         // SAFETY: Clearing user data on our own valid observer window before teardown.
