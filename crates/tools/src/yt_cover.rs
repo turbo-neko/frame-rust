@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
@@ -52,6 +52,28 @@ pub(crate) fn portable_cache_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
+fn format_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let days = (secs / 86_400) as i64;
+    let sod = secs % 86_400;
+    let (hh, mm, ss) = (sod / 3600, (sod % 3600) / 60, sod % 60);
+    // Howard Hinnant's civil_from_days (days since 1970-01-01).
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = y + i64::from(m <= 2);
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
+}
+
 fn log_hd_event(message: &str) {
     let Some(app_root) = app_root_dir() else {
         return;
@@ -66,7 +88,7 @@ fn log_hd_event(message: &str) {
         let _ = fs::rename(&log_path, &prev);
     }
     if let Ok(mut file) = OpenOptions::new().create(true).append(true).open(&log_path) {
-        let _ = writeln!(file, "{message}");
+        let _ = writeln!(file, "[{}] {message}", format_utc_timestamp());
     }
 }
 
@@ -137,6 +159,8 @@ where
         }
     } else if let Some(bytes) = fetch_youtube_thumbnail_fast(req, &queries, stop_flag, stop_flag) {
         ("yt-fast", Some(bytes))
+    } else if should_skip_itunes_fallback(req) {
+        ("miss", None)
     } else {
         ("itunes", itunes_fn(&itunes_query, stop_flag))
     };
@@ -188,6 +212,15 @@ fn looks_like_youtube_only_upload(req: &HdCoverRequest) -> bool {
     YT_HINTS.iter().any(|h| hay.contains(h)) || req.duration_sec > 600.0 || req.artist.contains('/')
 }
 
+fn should_skip_itunes_fallback(req: &HdCoverRequest) -> bool {
+    if req.duration_sec > 600.0 {
+        return true;
+    }
+    let hay = format!("{} {}", req.title, req.artist).to_lowercase();
+    hay.split(|c: char| !c.is_alphanumeric())
+        .any(|tok| matches!(tok, "playlist" | "mix"))
+}
+
 pub(crate) fn select_itunes_query(queries: &[String]) -> String {
     queries.first().cloned().unwrap_or_default()
 }
@@ -200,7 +233,10 @@ pub(crate) fn build_search_queries(req: &HdCoverRequest) -> Vec<String> {
         return Vec::new();
     }
 
-    let segments = split_clean_segments(raw_title);
+    let mut segments = split_clean_segments(raw_title);
+    while segments.len() > 1 && is_noise_segment(&segments[0]) {
+        segments.remove(0);
+    }
     let clean_artist = sanitize_artist_field(req.artist.trim());
     let mut queries = Vec::new();
     let mut push_unique = |q: String| {
@@ -236,8 +272,46 @@ pub(crate) fn build_search_queries(req: &HdCoverRequest) -> Vec<String> {
         push_unique(base.clone());
     }
 
-    queries.truncate(3);
+    queries.truncate(2);
     queries
+}
+
+fn is_noise_segment(seg: &str) -> bool {
+    const TAGS: &[&str] = &[
+        "viral",
+        "clip",
+        "live",
+        "mv",
+        "pv",
+        "official",
+        "audio",
+        "video",
+        "lyric",
+        "lyrics",
+        "full",
+        "hd",
+        "4k",
+        "vietsub",
+        "karaoke",
+        "short",
+        "shorts",
+        "teaser",
+        "fancam",
+        "perf",
+        "performance",
+    ];
+    let mut saw_token = false;
+    for tok in seg
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+    {
+        saw_token = true;
+        if !TAGS.contains(&tok) {
+            return false;
+        }
+    }
+    saw_token
 }
 
 pub(crate) fn clean_title_for_matching(raw: &str) -> String {
@@ -257,7 +331,7 @@ fn split_clean_segments(raw: &str) -> Vec<String> {
         no_brackets.as_str()
     };
     let normalized = source
-        .replace(['|', '｜', '‖', 'ㅣ', '•', '·'], " \x1f ")
+        .replace(['|', '｜', '‖', 'ㅣ', '•', '·', '／'], " \x1f ")
         .replace(" - ", " \x1f ")
         .replace(" – ", " \x1f ")
         .replace(" — ", " \x1f ")
@@ -274,44 +348,40 @@ fn split_clean_segments(raw: &str) -> Vec<String> {
 }
 
 fn strip_noise_phrases(seg: &str) -> String {
-    let mut s = seg.split_whitespace().collect::<Vec<_>>().join(" ");
-    const PHRASES: &[&str] = &[
-        "official music video",
-        "official lyric video",
-        "official audio",
-        "official video",
-        "official mv",
-        "music video",
-        "lyric video",
-        "mv chính thức",
-        "lyrics",
-        "m/v",
+    let mut words: Vec<&str> = seg.split_whitespace().collect();
+    const PHRASES: &[&[&str]] = &[
+        &["official", "music", "video"],
+        &["official", "lyric", "video"],
+        &["official", "audio"],
+        &["official", "video"],
+        &["official", "mv"],
+        &["music", "video"],
+        &["lyric", "video"],
+        &["mv", "chính", "thức"],
+        &["lyrics"],
+        &["m/v"],
     ];
-    let low = s.to_lowercase();
-    for phrase in PHRASES {
-        if low == *phrase {
-            return String::new();
-        }
-    }
-    // Strip trailing/leading standalone tags without mangling actual song titles.
     let mut changed = true;
-    while changed {
+    while changed && !words.is_empty() {
         changed = false;
-        let cur_low = s.to_lowercase();
         for phrase in PHRASES {
-            if cur_low == *phrase {
-                return String::new();
-            }
-            if let Some(prefix) = cur_low.strip_suffix(phrase)
-                && prefix.ends_with(' ')
-            {
-                s = s[..prefix.len()].trim_end().to_string();
-                changed = true;
-                break;
+            if words.len() >= phrase.len() {
+                let start = words.len() - phrase.len();
+                // Compare word-by-word lowercased so byte-length changes (e.g. 'İ', 'K') never
+                // panic or corrupt slices of the original string.
+                if words[start..]
+                    .iter()
+                    .zip(phrase.iter())
+                    .all(|(w, pw)| w.to_lowercase() == *pw)
+                {
+                    words.truncate(start);
+                    changed = true;
+                    break;
+                }
             }
         }
     }
-    s
+    words.join(" ")
 }
 
 fn sanitize_artist_field(raw: &str) -> String {
@@ -335,13 +405,61 @@ fn sanitize_artist_field(raw: &str) -> String {
         .join(" ")
 }
 
+fn is_noise_lenticular_content(inner: &str) -> bool {
+    const NOISE_TOKENS: &[&str] = &[
+        "mv", "official", "lyrics", "audio", "full", "pv", "live", "hd", "4k", "playlist",
+        "vietsub", "karaoke", "short", "shorts",
+    ];
+    if inner.contains("歌詞") {
+        return true;
+    }
+    inner
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| NOISE_TOKENS.contains(&tok))
+}
+
 fn strip_noise_brackets(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut depth = 0u32;
-    for ch in raw.chars() {
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
         match ch {
-            '[' | '(' | '【' | '「' | '『' => depth = depth.saturating_add(1),
-            ']' | ')' | '】' | '」' | '』' => depth = depth.saturating_sub(1),
+            '[' | '(' => depth = depth.saturating_add(1),
+            ']' | ')' => depth = depth.saturating_sub(1),
+            // CJK corner quotes routinely carry the actual song/artist title.
+            '「' | '」' | '『' | '』' if depth == 0 => out.push(' '),
+            '【' if depth == 0 => {
+                let mut inner = String::new();
+                let mut nested = 1u32;
+                let mut closed = false;
+                for c in chars.by_ref() {
+                    if c == '【' {
+                        nested += 1;
+                        inner.push(c);
+                    } else if c == '】' {
+                        nested -= 1;
+                        if nested == 0 {
+                            closed = true;
+                            break;
+                        }
+                        inner.push(c);
+                    } else {
+                        inner.push(c);
+                    }
+                }
+                if !closed || !is_noise_lenticular_content(&inner) {
+                    out.push(' ');
+                    for c in inner.chars() {
+                        match c {
+                            '「' | '」' | '『' | '』' => out.push(' '),
+                            _ => out.push(c),
+                        }
+                    }
+                    out.push(' ');
+                }
+            }
+            '】' if depth == 0 => out.push(' '),
             _ if depth == 0 => out.push(ch),
             _ => {}
         }
@@ -357,7 +475,7 @@ fn fetch_youtube_thumbnail_fast(
 ) -> Option<Vec<u8>> {
     let mut best: Option<(f64, String)> = None;
 
-    for query in queries {
+    for query in queries.iter().take(2) {
         if stop_flag.load(Ordering::Acquire) || cancel_flag.load(Ordering::Acquire) {
             return None;
         }
@@ -376,11 +494,11 @@ fn fetch_youtube_thumbnail_fast(
         let html = String::from_utf8_lossy(&html_bytes);
         for (id, title, channel, dur) in parse_yt_initial_data_videos(&html) {
             let score = score_candidate_yt(req, &title, &channel, dur);
-            if score >= 0.45 && best.as_ref().is_none_or(|(s, _)| score > *s) {
+            if score >= 0.65 && best.as_ref().is_none_or(|(s, _)| score > *s) {
                 best = Some((score, id));
             }
         }
-        if best.is_some() {
+        if best.as_ref().is_some_and(|(s, _)| *s >= 0.85) {
             break;
         }
     }
@@ -487,8 +605,7 @@ fn download_best_yt_thumbnail(
     let url_hq = format!("https://i.ytimg.com/vi/{video_id}/hq720.jpg");
     let url_sd = format!("https://i.ytimg.com/vi/{video_id}/sddefault.jpg");
     let got_max = AtomicBool::new(false);
-    let got_max_or_hq = AtomicBool::new(false);
-    let (res_max, res_hq, res_sd) = thread::scope(|s| {
+    let (res_max, res_hq) = thread::scope(|s| {
         let h_max = s.spawn(|| {
             let b = curl_get_yt(
                 &url_max,
@@ -501,12 +618,11 @@ fn download_best_yt_thumbnail(
             .filter(|b| is_hd_image(b));
             if b.is_some() {
                 got_max.store(true, Ordering::Release);
-                got_max_or_hq.store(true, Ordering::Release);
             }
             b
         });
         let h_hq = s.spawn(|| {
-            let b = curl_get_yt_any(
+            curl_get_yt_any(
                 &url_hq,
                 AllowedYtHost::ThumbnailCdn,
                 4,
@@ -515,31 +631,21 @@ fn download_best_yt_thumbnail(
                 cancel_flag,
                 &got_max,
             )
-            .filter(|b| is_hd_image(b));
-            if b.is_some() {
-                got_max_or_hq.store(true, Ordering::Release);
-            }
-            b
-        });
-        let h_sd = s.spawn(|| {
-            curl_get_yt_any(
-                &url_sd,
-                AllowedYtHost::ThumbnailCdn,
-                4,
-                false,
-                stop_flag,
-                cancel_flag,
-                &got_max_or_hq,
-            )
             .filter(|b| is_hd_image(b))
         });
-        (
-            h_max.join().ok().flatten(),
-            h_hq.join().ok().flatten(),
-            h_sd.join().ok().flatten(),
-        )
+        (h_max.join().ok().flatten(), h_hq.join().ok().flatten())
     });
-    res_max.or(res_hq).or(res_sd)
+    res_max.or(res_hq).or_else(|| {
+        curl_get_yt(
+            &url_sd,
+            AllowedYtHost::ThumbnailCdn,
+            4,
+            false,
+            stop_flag,
+            cancel_flag,
+        )
+        .filter(|b| is_hd_image(b))
+    })
 }
 
 fn is_allowed_yt_url(url: &str, kind: AllowedYtHost) -> bool {
@@ -762,5 +868,48 @@ mod tests {
             "imase",
             210.0
         )));
+    }
+
+    #[test]
+    fn strip_noise_phrases_handles_utf8_case_folding_length_changes() {
+        assert_eq!(strip_noise_phrases("İ official video"), "İ");
+        assert_eq!(strip_noise_phrases("aK official video"), "aK");
+        assert_eq!(strip_noise_phrases("Song Official Music Video"), "Song");
+        assert_eq!(strip_noise_phrases("Official MV"), "");
+    }
+
+    #[test]
+    fn preserves_cjk_quotes_non_noise_lenticular_brackets_and_fullwidth_slash() {
+        assert_eq!(strip_noise_brackets("Superfly「花蔭」"), "Superfly 花蔭");
+        assert_eq!(
+            strip_noise_brackets("【imase】NIGHT DANCER"),
+            "imase NIGHT DANCER"
+        );
+        assert_eq!(
+            strip_noise_brackets("【Official MV】YOASOBI「アイドル」"),
+            "YOASOBI アイドル"
+        );
+        assert_eq!(
+            strip_noise_brackets("【歌詞】米津玄師『Lemon』"),
+            "米津玄師 Lemon"
+        );
+
+        let q_slash = build_search_queries(&req("Superfly「花蔭」／Official Video", "", 210.0));
+        assert_eq!(q_slash[0], "Superfly 花蔭");
+
+        let q_lead_noise =
+            build_search_queries(&req("VIRAL CLIP - Artist - Song", "Uploader", 200.0));
+        assert_eq!(q_lead_noise[0], "Artist Song");
+
+        let q_collab = build_search_queries(&req("Artist A × Artist B - Song", "", 200.0));
+        assert!(q_collab[0].contains('×'));
+
+        assert!(should_skip_itunes_fallback(&req("Long Mix", "DJ", 900.0)));
+        assert!(should_skip_itunes_fallback(&req(
+            "Chill Playlist",
+            "Ch",
+            180.0
+        )));
+        assert!(!should_skip_itunes_fallback(&req("Remix", "Artist", 210.0)));
     }
 }
