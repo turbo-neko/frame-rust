@@ -37,6 +37,8 @@ mod transition;
 mod video_rest;
 #[cfg(windows)]
 mod widgets;
+#[cfg(windows)]
+mod yt_cover;
 
 #[cfg(any(windows, target_os = "linux"))]
 use std::collections::HashMap;

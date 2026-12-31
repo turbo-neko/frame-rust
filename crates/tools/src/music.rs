@@ -1206,13 +1206,8 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
     let mut audio_is_paused = false;
     let mut media_rev = 0u64;
     let mut timeline_rev = 0u64;
-    let fetch_hd_covers = if has_flag(args, "--fetch-hd-covers") {
-        true
-    } else if has_flag(args, "--no-hd-covers") {
-        false
-    } else {
-        settings.music.fetch_hd_covers
-    };
+    // Personal build: HD cover lookup enabled by default (override with --no-hd-covers).
+    let fetch_hd_covers = !has_flag(args, "--no-hd-covers");
     let uses_cover = render_cfg.show_album_art
         || scene_needs_media
         || (bundle_opt.as_ref().is_some_and(|b| b.scene.is_none())
@@ -1528,6 +1523,15 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                             smtc_monitor.send_transport(MediaTransportCommand::Previous);
                         }
                         MusicControlButton::PlayPause => {
+                            let next_playing = !bundle.renderer.is_playing();
+                            bundle.renderer.set_optimistic_playing(next_playing);
+                            if let Some(ref audio) = audio_capture
+                                && !scene_needs_audio
+                                && audio_is_paused == next_playing
+                            {
+                                audio_is_paused = !next_playing;
+                                audio.set_paused(!next_playing);
+                            }
                             smtc_monitor.send_transport(MediaTransportCommand::PlayPause);
                         }
                         MusicControlButton::Next => {

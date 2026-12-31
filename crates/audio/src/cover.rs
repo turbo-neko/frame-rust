@@ -121,7 +121,7 @@ pub fn without_player_frame(image: DynamicImage, source_app_id: &str) -> Dynamic
     if !source_app_id.to_ascii_lowercase().contains("spotify")
         || (image.width(), image.height()) != (SIZE, SIZE)
     {
-        return image;
+        return strip_browser_letterbox(image, source_app_id);
     }
     let pixels = image.to_rgba8();
     let margin = *pixels.get_pixel(0, 0);
@@ -144,8 +144,60 @@ pub fn without_player_frame(image: DynamicImage, source_app_id: &str) -> Dynamic
     if framed {
         image.crop_imm(LEFT, 0, SIDE, SIDE)
     } else {
-        image
+        strip_browser_letterbox(image, source_app_id)
     }
+}
+
+/// Crops symmetric black letterbox bars added by browsers around 16:9 video thumbnails so the
+/// artwork fills the Now Playing card without wasting area or amplifying blur.
+fn strip_browser_letterbox(image: DynamicImage, source_app_id: &str) -> DynamicImage {
+    let low = source_app_id.to_ascii_lowercase();
+    if !crate::media_types::is_browser_source_id(&low) && low != "browser" {
+        return image;
+    }
+    let (w, h) = (image.width(), image.height());
+    if w < 64 || h < 64 {
+        return image;
+    }
+    let rgba = image.to_rgba8();
+    let step = (w / 64).max(1);
+    let is_bar_row = |y: u32| {
+        (0..w).step_by(step as usize).all(|x| {
+            let p = rgba.get_pixel(x, y).0;
+            p[0] <= 14 && p[1] <= 14 && p[2] <= 14 && p[3] >= 240
+        })
+    };
+
+    let mut top = 0u32;
+    while top < h / 3 && is_bar_row(top) {
+        top += 1;
+    }
+    let mut bot = 0u32;
+    while bot < h / 3 && is_bar_row(h - 1 - bot) {
+        bot += 1;
+    }
+
+    let min_bar = h / 20;
+    let sym_tol = (h / 20).max(4);
+    if top < min_bar || bot < min_bar || top.abs_diff(bot) > sym_tol {
+        return image;
+    }
+    let kept_h = h.saturating_sub(top + bot);
+    if kept_h < (h * 4) / 10 {
+        return image;
+    }
+    // Avoid cropping solid-black images: require real interior brightness.
+    let y_step = (kept_h / 16).max(1);
+    let has_content = (top..h - bot).step_by(y_step as usize).any(|y| {
+        (0..w).step_by(step as usize).any(|x| {
+            let p = rgba.get_pixel(x, y).0;
+            p[0].max(p[1]).max(p[2]) >= 28
+        })
+    });
+    if !has_content {
+        return image;
+    }
+    image.crop_imm(0, top, w, kept_h)
 }
 
 /// Returns `true` when `file` looks like a browser's own app icon emitted via SMTC before real
@@ -549,5 +601,26 @@ mod tests {
             }
         });
         assert!(!is_browser_app_icon_image(&edge_touching.into(), "chrome"));
+    }
+
+    #[test]
+    fn crops_symmetric_black_letterbox_bars_on_browser_thumbnails() {
+        let letterboxed = image::RgbaImage::from_fn(200, 200, |x, y| {
+            if !(30..170).contains(&y) {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([x as u8, 120, 180, 255])
+            }
+        });
+        let cropped = without_player_frame(letterboxed.clone().into(), "Chrome");
+        assert_eq!((cropped.width(), cropped.height()), (200, 140));
+
+        // Non-browser sources and pure black images remain untouched.
+        let untouched = without_player_frame(letterboxed.into(), "Spotify.exe");
+        assert_eq!((untouched.width(), untouched.height()), (200, 200));
+
+        let black = image::RgbaImage::from_pixel(128, 128, image::Rgba([0, 0, 0, 255]));
+        let kept = without_player_frame(black.into(), "Chrome");
+        assert_eq!((kept.width(), kept.height()), (128, 128));
     }
 }

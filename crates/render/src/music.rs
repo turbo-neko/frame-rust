@@ -32,9 +32,9 @@ const PALETTE_SAMPLE_SIZE: u32 = 32;
 const MAX_ART_TEXTURE_SIZE: u32 = 1280;
 const BLUR_RADIUS: usize = 4;
 const BLUR_PASSES: usize = 2;
-const BG_CROSSFADE_SEC: f32 = 1.40;
-const ART_CROSSFADE_SEC: f32 = 0.45;
-const PALETTE_LERP_SEC: f32 = 1.40;
+const BG_CROSSFADE_SEC: f32 = 0.25;
+const ART_CROSSFADE_SEC: f32 = 0.12;
+const PALETTE_LERP_SEC: f32 = 0.25;
 
 const MUSIC_STAGE_WGSL: &str = include_str!("music_shader.wgsl");
 
@@ -440,6 +440,7 @@ pub struct MusicRenderer {
     last_step_at: Instant,
     hovered_control: Option<MusicControlButton>,
     repeat_enabled: bool,
+    optimistic_play: Option<(bool, Instant)>,
     needs_redraw: bool,
 }
 
@@ -686,6 +687,7 @@ impl MusicRenderer {
             last_step_at: now,
             hovered_control: None,
             repeat_enabled: false,
+            optimistic_play: None,
             needs_redraw: true,
         }
     }
@@ -721,8 +723,25 @@ impl MusicRenderer {
     }
 
     /// Updates active media metadata and swaps/blurs SMTC artwork strictly on `thumbnail_rev`.
-    pub fn update_media(&mut self, gpu: &GpuContext, snap: MediaMetadataSnapshot) {
+    pub fn update_media(&mut self, gpu: &GpuContext, mut snap: MediaMetadataSnapshot) {
         let now = Instant::now();
+        if !snap.has_track_info() {
+            self.optimistic_play = None;
+        } else if let Some((target_playing, until)) = self.optimistic_play {
+            let snap_playing = snap.state == MediaPlaybackState::Playing;
+            let track_changed = snap.title != self.media.title
+                || snap.artist != self.media.artist
+                || snap.album_title != self.media.album_title;
+            if snap_playing == target_playing || track_changed || now >= until {
+                self.optimistic_play = None;
+            } else {
+                snap.state = if target_playing {
+                    MediaPlaybackState::Playing
+                } else {
+                    MediaPlaybackState::Paused
+                };
+            }
+        }
         let meta_changed = snap.metadata_or_state_differs(&self.media);
         let pos_jumped = self.config.show_progress
             && ((snap.position_sec - self.extrapolated_position()).abs() >= 0.75
@@ -800,6 +819,23 @@ impl MusicRenderer {
         }
     }
 
+    /// Applies an immediate optimistic play/pause state on click while SMTC catches up.
+    pub fn set_optimistic_playing(&mut self, playing: bool) {
+        if !self.media.has_track_info() {
+            return;
+        }
+        self.optimistic_play = Some((
+            playing,
+            Instant::now() + std::time::Duration::from_millis(350),
+        ));
+        self.media.state = if playing {
+            MediaPlaybackState::Playing
+        } else {
+            MediaPlaybackState::Paused
+        };
+        self.needs_redraw = true;
+    }
+
     /// Returns `true` when crossfades, ease-outs, living liquid-mesh, or active visualizer need
     /// smooth frame pacing.
     #[must_use]
@@ -862,7 +898,7 @@ impl MusicRenderer {
         }
         let is_playing = self.media.state == MediaPlaybackState::Playing;
         let play_target = if is_playing { 1.0 } else { 0.0 };
-        let ease_rate = 1.0 - (1.0 - 0.11_f32).powf((dt * 60.0).clamp(0.25, 2.5));
+        let ease_rate = 1.0 - (1.0 - 0.28_f32).powf((dt * 60.0).clamp(0.25, 2.5));
         self.play_ease += (play_target - self.play_ease) * ease_rate;
         if (self.play_ease - play_target).abs() <= 0.004 {
             self.play_ease = play_target;
@@ -961,9 +997,9 @@ impl MusicRenderer {
         };
 
         let trans_sec = self.transition_started.elapsed().as_secs_f32();
-        let bg_fade = smoothstep01(trans_sec / BG_CROSSFADE_SEC);
-        let art_fade = smoothstep01(trans_sec / ART_CROSSFADE_SEC);
-        let pal_fade = smoothstep01(trans_sec / PALETTE_LERP_SEC);
+        let bg_fade = ease_out_cubic01(trans_sec / BG_CROSSFADE_SEC);
+        let art_fade = ease_out_cubic01(trans_sec / ART_CROSSFADE_SEC);
+        let pal_fade = ease_out_cubic01(trans_sec / PALETTE_LERP_SEC);
         let pal = self.palette_prev.lerp(self.palette_curr, pal_fade);
 
         let has_track = self.media.has_track_info();
@@ -1445,7 +1481,7 @@ fn format_track_lines(snap: &MediaMetadataSnapshot) -> (String, String, String) 
     };
     let src = snap.friendly_source_name();
     let state_word = match snap.state {
-        MediaPlaybackState::Playing => "NOW PLAYING",
+        MediaPlaybackState::Playing => "PLAYING",
         MediaPlaybackState::Paused => "PAUSED",
         MediaPlaybackState::Stopped => "STOPPED",
     };
@@ -1981,9 +2017,9 @@ fn load_music_fonts() -> (Option<Font>, Option<Font>) {
     (reg, bold)
 }
 
-fn smoothstep01(x: f32) -> f32 {
-    let t = x.clamp(0.0, 1.0);
-    t * t * (3.0 - 2.0 * t)
+fn ease_out_cubic01(x: f32) -> f32 {
+    let u = 1.0 - x.clamp(0.0, 1.0);
+    1.0 - u * u * u
 }
 
 fn create_rgba_texture(
@@ -2236,7 +2272,7 @@ mod tests {
         let (t, a, badge) = format_track_lines(&single);
         assert_eq!(t, "Midnight City");
         assert_eq!(a, "M83");
-        assert_eq!(badge, "NOW PLAYING  ·  SPOTIFY");
+        assert_eq!(badge, "PLAYING  ·  SPOTIFY");
     }
 
     #[test]

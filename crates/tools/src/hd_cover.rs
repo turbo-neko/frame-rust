@@ -1,4 +1,4 @@
-﻿//! Non-blocking HD album cover art resolver for the Now Playing wallpaper on Windows.
+//! Non-blocking HD album cover art resolver for the Now Playing wallpaper on Windows.
 //!
 //! Opt-in only (disabled by default): queries Apple's iTunes Search API (`1000x1000` square
 //! artwork) on a background thread when the active player only exposes a low-resolution SMTC
@@ -30,7 +30,7 @@ const MIN_IMAGE_BYTES: usize = 8 * 1024;
 const MAX_IMAGE_BYTES: usize = 8 * 1024 * 1024;
 const MIN_HD_SHORT_SIDE: u32 = 480;
 const MAX_DISK_CACHE_FILES: usize = 150;
-const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(20 * 60);
 const CURL_TIMEOUT: Duration = Duration::from_secs(5);
 static TMP_FILE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -248,9 +248,11 @@ fn worker_loop(
 }
 
 fn cache_directory() -> Option<PathBuf> {
-    env::var_os("LOCALAPPDATA")
-        .map(PathBuf::from)
-        .map(|p| p.join("frame-rust").join("hd_covers"))
+    crate::yt_cover::portable_cache_dir().or_else(|| {
+        env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .map(|p| p.join("frame-rust").join("hd_covers"))
+    })
 }
 
 fn write_cache_with_eviction(path: &Path, bytes: &[u8]) {
@@ -293,81 +295,25 @@ fn write_cache_with_eviction(path: &Path, bytes: &[u8]) {
 }
 
 fn should_skip_hd_lookup(req: &HdCoverRequest) -> bool {
-    let src = req.source_app_id.to_ascii_lowercase();
-    let title = req.title.to_ascii_lowercase();
-    src.contains("tiktok")
-        || title.contains("#shorts")
-        || title.contains("#shortvideo")
-        || title.contains("#tiktok")
+    crate::yt_cover::should_skip_personal_lookup(req)
 }
 
 fn fetch_hd_artwork(req: &HdCoverRequest, stop_flag: &AtomicBool) -> Option<Vec<u8>> {
     if should_skip_hd_lookup(req) || stop_flag.load(Ordering::Acquire) {
         return None;
     }
-    let query = build_itunes_query(req)?;
-    fetch_itunes_artwork(req, &query, stop_flag)
+    crate::yt_cover::fetch_with_youtube_race(req, stop_flag, |q, cancel| {
+        if cancel.load(Ordering::Acquire) {
+            return None;
+        }
+        fetch_itunes_artwork(req, q, stop_flag)
+    })
 }
 
+#[cfg(test)]
 fn build_itunes_query(req: &HdCoverRequest) -> Option<String> {
-    let raw_title = req.title.trim();
-    if raw_title.is_empty() {
-        return None;
-    }
-    let clean_title = strip_noise_brackets(raw_title);
-    let base_title = if clean_title.is_empty() {
-        raw_title
-    } else {
-        clean_title.as_str()
-    };
-    // Titles like "Artist - Song (Lyrics)" already contain both artist and title.
-    if base_title.contains(" - ") {
-        return Some(base_title.to_string());
-    }
-    let clean_artist = sanitize_artist_field(req.artist.trim());
-    if !clean_artist.is_empty()
-        && !base_title
-            .to_lowercase()
-            .contains(&clean_artist.to_lowercase())
-    {
-        Some(format!("{base_title} {clean_artist}"))
-    } else {
-        Some(base_title.to_string())
-    }
-}
-
-fn sanitize_artist_field(raw: &str) -> String {
-    let mut end = raw.len();
-    for sep in [" - ", " | ", "•", "·", ","] {
-        if let Some(pos) = raw.find(sep) {
-            end = end.min(pos);
-        }
-    }
-    raw[..end]
-        .split_whitespace()
-        .filter(|tok| {
-            let is_date = tok.contains('/')
-                || (tok.len() == 4 && tok.bytes().all(|b| b.is_ascii_digit()))
-                || (tok.bytes().filter(|b| *b == b'.').count() >= 2
-                    && tok.bytes().all(|b| b.is_ascii_digit() || b == b'.'));
-            !is_date && !tok.starts_with('#')
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-fn strip_noise_brackets(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let mut depth = 0u32;
-    for ch in raw.chars() {
-        match ch {
-            '[' | '(' => depth = depth.saturating_add(1),
-            ']' | ')' => depth = depth.saturating_sub(1),
-            _ if depth == 0 => out.push(ch),
-            _ => {}
-        }
-    }
-    out.split_whitespace().collect::<Vec<_>>().join(" ")
+    let queries = crate::yt_cover::build_search_queries(req);
+    (!queries.is_empty()).then(|| crate::yt_cover::select_itunes_query(&queries))
 }
 
 fn fetch_itunes_artwork(
@@ -376,43 +322,67 @@ fn fetch_itunes_artwork(
     stop_flag: &AtomicBool,
 ) -> Option<Vec<u8>> {
     let encoded = url_encode(query);
-    let url = format!("https://itunes.apple.com/search?term={encoded}&entity=song&limit=5");
-    let json_bytes = curl_download(&url, AllowedUrlKind::ItunesSearch, 4, stop_flag)?;
-    let root = serde_json::from_slice::<Value>(&json_bytes).ok()?;
-    let results = root.get("results").and_then(Value::as_array)?;
-
     let mut best: Option<(f64, String)> = None;
-    for item in results {
-        let cand_title = item.get("trackName").and_then(Value::as_str).unwrap_or("");
-        let cand_artist = item.get("artistName").and_then(Value::as_str).unwrap_or("");
-        let cand_album = item
-            .get("collectionName")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        let cand_dur = item
-            .get("trackTimeMillis")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0)
-            / 1000.0;
-        let Some(art_url) = item.get("artworkUrl100").and_then(Value::as_str) else {
+    for url in [
+        format!("https://itunes.apple.com/search?country=VN&term={encoded}&entity=song&limit=5"),
+        format!("https://itunes.apple.com/search?term={encoded}&entity=song&limit=5"),
+    ] {
+        if stop_flag.load(Ordering::Acquire) {
+            return None;
+        }
+        let Some(json_bytes) = curl_download(&url, AllowedUrlKind::ItunesSearch, 4, stop_flag)
+        else {
             continue;
         };
-        let hd_url = art_url
-            .replace("100x100bb.jpg", "1000x1000bb.jpg")
-            .replace("100x100bb.png", "1000x1000bb.png");
-        if !is_allowed_itunes_url(&hd_url, AllowedUrlKind::AppleArtwork) {
+        let Ok(root) = serde_json::from_slice::<Value>(&json_bytes) else {
             continue;
+        };
+        let Some(results) = root.get("results").and_then(Value::as_array) else {
+            continue;
+        };
+        for item in results {
+            let cand_title = item.get("trackName").and_then(Value::as_str).unwrap_or("");
+            let cand_artist = item.get("artistName").and_then(Value::as_str).unwrap_or("");
+            let cand_album = item
+                .get("collectionName")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let cand_dur = item
+                .get("trackTimeMillis")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0)
+                / 1000.0;
+            let Some(art_url) = item.get("artworkUrl100").and_then(Value::as_str) else {
+                continue;
+            };
+            let hd_url = art_url
+                .replace("100x100bb.jpg", "1000x1000bb.jpg")
+                .replace("100x100bb.png", "1000x1000bb.png");
+            if !is_allowed_itunes_url(&hd_url, AllowedUrlKind::AppleArtwork) {
+                continue;
+            }
+            let score = score_candidate(req, cand_title, cand_artist, cand_album, cand_dur);
+            if score >= 0.85 && best.as_ref().is_none_or(|(s, _)| score > *s) {
+                best = Some((score, hd_url));
+            }
         }
-        // Require a strong title + artist match so we never show another song's cover.
-        let score = score_candidate(req, cand_title, cand_artist, cand_album, cand_dur);
-        if score >= 0.85 && best.as_ref().is_none_or(|(s, _)| score > *s) {
-            best = Some((score, hd_url));
+        if best.is_some() {
+            break;
         }
     }
 
     let (_, hd_url) = best?;
     let bytes = curl_download(&hd_url, AllowedUrlKind::AppleArtwork, 5, stop_flag)?;
     is_hd_image(&bytes).then_some(bytes)
+}
+
+pub(crate) fn score_candidate_yt(
+    req: &HdCoverRequest,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_dur: f64,
+) -> f64 {
+    score_candidate_inner(req, cand_title, cand_artist, "", cand_dur, false)
 }
 
 fn score_candidate(
@@ -422,24 +392,28 @@ fn score_candidate(
     cand_album: &str,
     cand_dur: f64,
 ) -> f64 {
-    let clean_req_title = strip_noise_brackets(&req.title);
-    let req_title = if clean_req_title.is_empty() {
-        req.title.as_str()
-    } else {
-        clean_req_title.as_str()
-    };
-    let clean_cand_title = strip_noise_brackets(cand_title);
-    let cand_title_cmp = if clean_cand_title.is_empty() {
-        cand_title
-    } else {
-        clean_cand_title.as_str()
-    };
-    let title_score = token_overlap(req_title, cand_title_cmp);
+    score_candidate_inner(req, cand_title, cand_artist, cand_album, cand_dur, true)
+}
+
+fn score_candidate_inner(
+    req: &HdCoverRequest,
+    cand_title: &str,
+    cand_artist: &str,
+    cand_album: &str,
+    cand_dur: f64,
+    require_artist_match: bool,
+) -> f64 {
+    let req_title = crate::yt_cover::clean_title_for_matching(&req.title);
+    let cand_title_cmp = crate::yt_cover::clean_title_for_matching(cand_title);
+    let title_score = token_overlap(&req_title, &cand_title_cmp);
+    if title_score < 0.34 {
+        return 0.0;
+    }
     let has_artist = !normalize_tokens(&req.artist).is_empty();
     let artist_score = if has_artist {
-        let overlap =
-            token_overlap(&req.artist, cand_artist).max(token_overlap(&req.artist, cand_title_cmp));
-        if overlap == 0.0 {
+        let overlap = token_overlap(&req.artist, cand_artist)
+            .max(token_overlap(&req.artist, &cand_title_cmp));
+        if require_artist_match && overlap == 0.0 {
             return 0.0;
         }
         overlap
@@ -641,7 +615,7 @@ pub(crate) fn image_short_side(bytes: &[u8]) -> Option<u32> {
     image_dimensions(bytes).map(|(w, h)| w.min(h))
 }
 
-fn is_hd_image(bytes: &[u8]) -> bool {
+pub(crate) fn is_hd_image(bytes: &[u8]) -> bool {
     is_valid_image(bytes)
         && image_dimensions(bytes).is_some_and(|(w, h)| w.min(h) >= MIN_HD_SHORT_SIDE)
 }
@@ -721,7 +695,7 @@ fn image_dimensions(b: &[u8]) -> Option<(u32, u32)> {
     None
 }
 
-fn url_encode(s: &str) -> String {
+pub(crate) fn url_encode(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for byte in s.bytes() {
         match byte {
@@ -766,7 +740,7 @@ mod tests {
     fn builds_clean_itunes_queries() {
         assert_eq!(
             build_itunes_query(&req("M83 - Midnight City (Official)", "SomeChannel", 243.0)),
-            Some("M83 - Midnight City".to_string())
+            Some("M83 Midnight City".to_string())
         );
         assert_eq!(
             build_itunes_query(&req("Midnight City", "M83 - 02/12/2023 #live", 243.0)),
