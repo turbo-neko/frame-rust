@@ -148,24 +148,29 @@ pub fn without_player_frame(image: DynamicImage, source_app_id: &str) -> Dynamic
     }
 }
 
-/// Crops symmetric black letterbox bars added by browsers around 16:9 video thumbnails so the
-/// artwork fills the Now Playing card without wasting area or amplifying blur.
+/// Crops symmetric black letterbox or pillarbox bars added by browsers around landscape video
+/// thumbnails so the artwork fills the Now Playing card without wasting area or amplifying blur.
 fn strip_browser_letterbox(image: DynamicImage, source_app_id: &str) -> DynamicImage {
     let low = source_app_id.to_ascii_lowercase();
     if !crate::media_types::is_browser_source_id(&low) && low != "browser" {
         return image;
     }
     let (w, h) = (image.width(), image.height());
-    if w < 64 || h < 64 {
+    // Require landscape input so dark minimalist 1:1 album covers are never trimmed.
+    if w < 64 || h < 64 || w * 10 < h * 11 {
         return image;
     }
     let rgba = image.to_rgba8();
-    let step = (w / 64).max(1);
+    let x_step = (w / 64).max(1) as usize;
+    let y_step_all = (h / 64).max(1) as usize;
     let is_bar_row = |y: u32| {
-        (0..w).step_by(step as usize).all(|x| {
-            let p = rgba.get_pixel(x, y).0;
-            p[0] <= 14 && p[1] <= 14 && p[2] <= 14 && p[3] >= 240
-        })
+        (0..w)
+            .step_by(x_step)
+            .chain(std::iter::once(w - 1))
+            .all(|x| {
+                let p = rgba.get_pixel(x, y).0;
+                p[0] <= 14 && p[1] <= 14 && p[2] <= 14 && p[3] >= 240
+            })
     };
 
     let mut top = 0u32;
@@ -176,28 +181,72 @@ fn strip_browser_letterbox(image: DynamicImage, source_app_id: &str) -> DynamicI
     while bot < h / 3 && is_bar_row(h - 1 - bot) {
         bot += 1;
     }
+    let min_bar_y = h / 20;
+    let sym_tol_y = (h / 20).max(4);
+    let cand_h = h.saturating_sub(top + bot);
+    let (y0, kept_h) = if top >= min_bar_y
+        && bot >= min_bar_y
+        && top.abs_diff(bot) <= sym_tol_y
+        && cand_h >= (h * 4) / 10
+    {
+        (top, cand_h)
+    } else {
+        (0, h)
+    };
 
-    let min_bar = h / 20;
-    let sym_tol = (h / 20).max(4);
-    if top < min_bar || bot < min_bar || top.abs_diff(bot) > sym_tol {
-        return image;
+    let is_bar_col = |x: u32| {
+        (y0..y0 + kept_h)
+            .step_by(y_step_all)
+            .chain(std::iter::once(y0 + kept_h - 1))
+            .all(|y| {
+                let p = rgba.get_pixel(x, y).0;
+                p[0] <= 8 && p[1] <= 8 && p[2] <= 8 && p[3] >= 240
+            })
+    };
+    let mut left = 0u32;
+    while left < w / 3 && is_bar_col(left) {
+        left += 1;
     }
-    let kept_h = h.saturating_sub(top + bot);
-    if kept_h < (h * 4) / 10 {
+    let mut right = 0u32;
+    while right < w / 3 && is_bar_col(w - 1 - right) {
+        right += 1;
+    }
+    let min_bar_x = w / 20;
+    let sym_tol_x = (w / 20).max(4);
+    let cand_w = w.saturating_sub(left + right);
+    let (x0, kept_w) = if left >= min_bar_x
+        && right >= min_bar_x
+        && left.abs_diff(right) <= sym_tol_x
+        && cand_w >= (h * 3) / 4
+        && cand_w >= (w * 2) / 5
+    {
+        (left, cand_w)
+    } else {
+        (0, w)
+    };
+
+    if (x0, y0, kept_w, kept_h) == (0, 0, w, h) {
         return image;
     }
     // Avoid cropping solid-black images: require real interior brightness.
-    let y_step = (kept_h / 16).max(1);
-    let has_content = (top..h - bot).step_by(y_step as usize).any(|y| {
-        (0..w).step_by(step as usize).any(|x| {
-            let p = rgba.get_pixel(x, y).0;
-            p[0].max(p[1]).max(p[2]) >= 28
-        })
-    });
+    let inner_y_step = (kept_h / 16).max(1) as usize;
+    let inner_x_step = (kept_w / 16).max(1) as usize;
+    let has_content = (y0..y0 + kept_h)
+        .step_by(inner_y_step)
+        .chain(std::iter::once(y0 + kept_h - 1))
+        .any(|y| {
+            (x0..x0 + kept_w)
+                .step_by(inner_x_step)
+                .chain(std::iter::once(x0 + kept_w - 1))
+                .any(|x| {
+                    let p = rgba.get_pixel(x, y).0;
+                    p[0].max(p[1]).max(p[2]) >= 28
+                })
+        });
     if !has_content {
         return image;
     }
-    image.crop_imm(0, top, w, kept_h)
+    image.crop_imm(x0, y0, kept_w, kept_h)
 }
 
 /// Returns `true` when `file` looks like a browser's own app icon emitted via SMTC before real
@@ -604,23 +653,62 @@ mod tests {
     }
 
     #[test]
-    fn crops_symmetric_black_letterbox_bars_on_browser_thumbnails() {
-        let letterboxed = image::RgbaImage::from_fn(200, 200, |x, y| {
+    fn crops_symmetric_black_bars_only_on_landscape_browser_thumbnails() {
+        // (a) 1:1 dark minimalist cover is NOT cropped.
+        let square_dark = image::RgbaImage::from_fn(200, 200, |x, y| {
             if !(30..170).contains(&y) {
                 image::Rgba([0, 0, 0, 255])
             } else {
                 image::Rgba([x as u8, 120, 180, 255])
             }
         });
+        let kept_square = without_player_frame(square_dark.into(), "Chrome");
+        assert_eq!((kept_square.width(), kept_square.height()), (200, 200));
+
+        // (b) 16:9 letterboxed image IS cropped (and edge pixel x=w-1 is sampled).
+        let letterboxed = image::RgbaImage::from_fn(320, 180, |x, y| {
+            if !(25..155).contains(&y) {
+                image::Rgba([0, 0, 0, 255])
+            } else {
+                image::Rgba([(x % 256) as u8, 120, 180, 255])
+            }
+        });
         let cropped = without_player_frame(letterboxed.clone().into(), "Chrome");
-        assert_eq!((cropped.width(), cropped.height()), (200, 140));
+        assert_eq!((cropped.width(), cropped.height()), (320, 130));
 
-        // Non-browser sources and pure black images remain untouched.
+        // Non-browser sources remain untouched.
         let untouched = without_player_frame(letterboxed.into(), "Spotify.exe");
-        assert_eq!((untouched.width(), untouched.height()), (200, 200));
+        assert_eq!((untouched.width(), untouched.height()), (320, 180));
 
-        let black = image::RgbaImage::from_pixel(128, 128, image::Rgba([0, 0, 0, 255]));
-        let kept = without_player_frame(black.into(), "Chrome");
-        assert_eq!((kept.width(), kept.height()), (128, 128));
+        // (c) 16:9 pillarboxed image with near-black side bars IS cropped.
+        let pillarboxed = image::RgbaImage::from_fn(320, 180, |x, y| {
+            if !(70..250).contains(&x) {
+                image::Rgba([4, 4, 4, 255])
+            } else {
+                image::Rgba([(x % 256) as u8, y as u8, 180, 255])
+            }
+        });
+        let cropped_p = without_player_frame(pillarboxed.into(), "Chrome");
+        assert_eq!((cropped_p.width(), cropped_p.height()), (180, 180));
+
+        // (d) Pure-black images (square and landscape) are NOT cropped.
+        let black_sq = image::RgbaImage::from_pixel(128, 128, image::Rgba([0, 0, 0, 255]));
+        let kept_sq = without_player_frame(black_sq.into(), "Chrome");
+        assert_eq!((kept_sq.width(), kept_sq.height()), (128, 128));
+
+        let black_wide = image::RgbaImage::from_pixel(320, 180, image::Rgba([0, 0, 0, 255]));
+        let kept_wide = without_player_frame(black_wide.into(), "Chrome");
+        assert_eq!((kept_wide.width(), kept_wide.height()), (320, 180));
+
+        // Bright pixel at x=w-1 prevents false letterbox cropping.
+        let edge_bright = image::RgbaImage::from_fn(320, 180, |x, y| {
+            if x == 319 || (25..155).contains(&y) {
+                image::Rgba([180, 180, 180, 255])
+            } else {
+                image::Rgba([0, 0, 0, 255])
+            }
+        });
+        let kept_edge = without_player_frame(edge_bright.into(), "Chrome");
+        assert_eq!((kept_edge.width(), kept_edge.height()), (320, 180));
     }
 }

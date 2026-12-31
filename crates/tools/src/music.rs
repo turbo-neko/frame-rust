@@ -1206,8 +1206,13 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
     let mut audio_is_paused = false;
     let mut media_rev = 0u64;
     let mut timeline_rev = 0u64;
-    // Personal build: HD cover lookup enabled by default (override with --no-hd-covers).
-    let fetch_hd_covers = !has_flag(args, "--no-hd-covers");
+    let fetch_hd_covers = if has_flag(args, "--fetch-hd-covers") {
+        true
+    } else if has_flag(args, "--no-hd-covers") {
+        false
+    } else {
+        settings.music.fetch_hd_covers
+    };
     let uses_cover = render_cfg.show_album_art
         || scene_needs_media
         || (bundle_opt.as_ref().is_some_and(|b| b.scene.is_none())
@@ -1441,6 +1446,7 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
             } else if smtc_monitor
                 .timeline_if_changed(&mut timeline_rev)
                 .is_some()
+                || bundle.renderer.optimistic_playing_expired(now_media)
             {
                 let latest = smtc_monitor.latest();
                 cover_pipeline.apply_to(bundle, latest, now_media);
@@ -1632,7 +1638,9 @@ pub(crate) fn cmd_run_music(args: &[String]) -> Result<(), String> {
                     left.clamp(Duration::from_millis(1), Duration::from_millis(100)),
                 );
             } else {
-                let idle_ms = if cover_pipeline.has_pending_timer() {
+                let idle_ms = if cover_pipeline.has_pending_timer()
+                    || bundle.renderer.has_optimistic_playing()
+                {
                     100
                 } else if bundle.renderer.is_playing() {
                     250

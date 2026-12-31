@@ -836,6 +836,18 @@ impl MusicRenderer {
         self.needs_redraw = true;
     }
 
+    /// Returns `true` when an optimistic play/pause override is pending.
+    #[must_use]
+    pub fn has_optimistic_playing(&self) -> bool {
+        self.optimistic_play.is_some()
+    }
+
+    /// Returns `true` when an optimistic play/pause override has passed its deadline.
+    #[must_use]
+    pub fn optimistic_playing_expired(&self, now: Instant) -> bool {
+        self.optimistic_play.is_some_and(|(_, until)| now >= until)
+    }
+
     /// Returns `true` when crossfades, ease-outs, living liquid-mesh, or active visualizer need
     /// smooth frame pacing.
     #[must_use]
@@ -898,7 +910,7 @@ impl MusicRenderer {
         }
         let is_playing = self.media.state == MediaPlaybackState::Playing;
         let play_target = if is_playing { 1.0 } else { 0.0 };
-        let ease_rate = 1.0 - (1.0 - 0.28_f32).powf((dt * 60.0).clamp(0.25, 2.5));
+        let ease_rate = 1.0 - (1.0 - 0.28_f32).powf((dt * 60.0).clamp(0.25, 6.0));
         self.play_ease += (play_target - self.play_ease) * ease_rate;
         if (self.play_ease - play_target).abs() <= 0.004 {
             self.play_ease = play_target;
@@ -1481,7 +1493,7 @@ fn format_track_lines(snap: &MediaMetadataSnapshot) -> (String, String, String) 
     };
     let src = snap.friendly_source_name();
     let state_word = match snap.state {
-        MediaPlaybackState::Playing => "PLAYING",
+        MediaPlaybackState::Playing => "NOW PLAYING",
         MediaPlaybackState::Paused => "PAUSED",
         MediaPlaybackState::Stopped => "STOPPED",
     };
@@ -2272,7 +2284,7 @@ mod tests {
         let (t, a, badge) = format_track_lines(&single);
         assert_eq!(t, "Midnight City");
         assert_eq!(a, "M83");
-        assert_eq!(badge, "PLAYING  ·  SPOTIFY");
+        assert_eq!(badge, "NOW PLAYING  ·  SPOTIFY");
     }
 
     #[test]
