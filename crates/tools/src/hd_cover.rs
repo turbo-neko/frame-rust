@@ -379,10 +379,9 @@ fn fetch_itunes_artwork(
 ) -> Option<Vec<u8>> {
     let encoded = url_encode(query);
     let mut best: Option<(f64, String)> = None;
-    for url in [
-        format!("https://itunes.apple.com/search?country=VN&term={encoded}&entity=song&limit=5"),
-        format!("https://itunes.apple.com/search?term={encoded}&entity=song&limit=5"),
-    ] {
+    for url in [format!(
+        "https://itunes.apple.com/search?term={encoded}&entity=song&limit=5"
+    )] {
         if stop_flag.load(Ordering::Acquire) || cancel_flag.load(Ordering::Acquire) {
             return None;
         }
