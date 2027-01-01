@@ -1,9 +1,9 @@
 //! Personal YouTube HD thumbnail & smart query-cleaning module for `frame-rust`.
 //!
 //! Kept in its own isolated file so rebasing onto future upstream releases causes minimal
-//! conflicts. Queries `ytInitialData` directly in parallel with iTunes VN, skips `yt-dlp`
-//! fallback (0/102 hits in real usage logs while adding 6–10s stalls on misses), and appends
-//! compact diagnostic lines to `<app_dir>\logs\hd-cover.log`.
+//! conflicts. Queries `ytInitialData` directly in parallel with Apple iTunes, skips `yt-dlp`
+//! fallback (0/102 hits in real usage logs while adding 6–10s stalls on misses), and writes
+//! diagnostic lines to `<app_dir>\logs\hd-cover.log` only when `FRAME_HD_COVER_LOG=1`.
 
 use std::env;
 use std::fs::{self, OpenOptions};
@@ -11,6 +11,7 @@ use std::io::{Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -74,7 +75,17 @@ fn format_utc_timestamp() -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}Z")
 }
 
+fn hd_log_enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        env::var("FRAME_HD_COVER_LOG").is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    })
+}
+
 fn log_hd_event(message: &str) {
+    if !hd_log_enabled() {
+        return;
+    }
     let Some(app_root) = app_root_dir() else {
         return;
     };

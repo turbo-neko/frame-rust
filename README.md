@@ -1,8 +1,18 @@
 <p align="center">
-  <a href="https://github.com/aliumutidiz/frame-rust/releases/latest"><img src="docs/assets/hero.webp" alt="Six desktops, one after another: an enchanted forest with glass widgets, a cafe at night with a nixie clock, a field of red flowers with paper scenes, a cable car over city lights, a blue night with thin white lines, and a cat at a window" width="100%" /></a>
+  <a href="https://github.com/turbo-neko/frame-rust/releases/latest"><img src="docs/assets/hero.webp" alt="Six desktops, one after another: an enchanted forest with glass widgets, a cafe at night with a nixie clock, a field of red flowers with paper scenes, a cable car over city lights, a blue night with thin white lines, and a cat at a window" width="100%" /></a>
 </p>
 
-<h1 align="center">frame-rust</h1>
+<h1 align="center">frame-rust (unofficial YouTube HD cover fork)</h1>
+
+> **Unofficial Windows fork** of [`aliumutidiz/frame-rust`](https://github.com/aliumutidiz/frame-rust) (GPL-3.0-only).
+> - **Downloads & in-app updates:** served from [`turbo-neko/frame-rust` Releases](https://github.com/turbo-neko/frame-rust/releases/latest) (Windows MSI & portable ZIP with `SHA256SUMS.txt` and build provenance attestation). Future in-app updates keep this fork's patches intact.
+> - **What's added on top of upstream:**
+>   - Best-effort YouTube HD thumbnail lookup (`www.youtube.com` `ytInitialData` + `i.ytimg.com`) in parallel with global Apple iTunes when **Fetch HD album covers** is enabled (no `yt-dlp`, falls back to the original thumbnail if YouTube changes HTML or rate-limits).
+>   - Symmetric black-letterbox/pillarbox crop for landscape browser thumbnails.
+>   - Cleaner browser query parsing (`「」`/`『』` preserved, `／`/noise stripping, 20-minute negative cache TTL, tighter match scoring, UTF-8-safe phrase trimming).
+>   - Snappier Music transitions (`0.25/0.12/0.25` crossfades, `optimistic_play` with SMTC expiry resync, 10 Hz `ease_rate`).
+> - **Privacy:** When **Fetch HD album covers** is turned on, song title and artist are sent to **both Apple iTunes and YouTube**. Diagnostic logging to `logs\hd-cover.log` is **off by default** (set `FRAME_HD_COVER_LOG=1` to enable).
+> - **Unsigned binaries & support:** Windows builds are unsigned and may trigger SmartScreen warnings. Please report fork-specific YouTube/cover issues on [`turbo-neko/frame-rust`](https://github.com/turbo-neko/frame-rust/issues), not upstream.
 
 <p align="center">
   Live wallpapers and desktop widgets for Windows, written in Rust.<br />
@@ -10,14 +20,14 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/aliumutidiz/frame-rust/releases/latest"><img src="docs/assets/button-windows.svg" alt="Download for Windows" height="46" /></a>
+  <a href="https://github.com/turbo-neko/frame-rust/releases/latest"><img src="docs/assets/button-windows.svg" alt="Download for Windows" height="46" /></a>
   &nbsp;
   <a href="#linux-experimental"><img src="docs/assets/button-linux.svg" alt="Get it for Linux, experimental" height="46" /></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/aliumutidiz/frame-rust/releases/latest"><img src="https://img.shields.io/github/v/release/aliumutidiz/frame-rust?style=flat&amp;logo=github&amp;logoColor=ffffff&amp;label=release&amp;labelColor=20242b&amp;color=c84b14" alt="Latest release" height="26" /></a>&nbsp;
-  <a href="https://github.com/aliumutidiz/frame-rust/releases"><img src="https://img.shields.io/github/downloads/aliumutidiz/frame-rust/total?style=flat&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjIuNCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMTIgM3YxMm0wIDBsLTUtNW01IDVsNS01TTQgMjBoMTYiLz48L3N2Zz4%3D&amp;label=downloads&amp;labelColor=20242b&amp;color=15803d" alt="Total downloads" height="26" /></a>&nbsp;
+  <a href="https://github.com/turbo-neko/frame-rust/releases/latest"><img src="https://img.shields.io/github/v/release/turbo-neko/frame-rust?style=flat&amp;logo=github&amp;logoColor=ffffff&amp;label=release&amp;labelColor=20242b&amp;color=c84b14" alt="Latest release" height="26" /></a>&nbsp;
+  <a href="https://github.com/turbo-neko/frame-rust/releases"><img src="https://img.shields.io/github/downloads/turbo-neko/frame-rust/total?style=flat&amp;logo=data%3Aimage%2Fsvg%2Bxml%3Bbase64%2CPHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0ibm9uZSIgc3Ryb2tlPSIjZmZmZmZmIiBzdHJva2Utd2lkdGg9IjIuNCIgc3Ryb2tlLWxpbmVjYXA9InJvdW5kIiBzdHJva2UtbGluZWpvaW49InJvdW5kIj48cGF0aCBkPSJNMTIgM3YxMm0wIDBsLTUtNW01IDVsNS01TTQgMjBoMTYiLz48L3N2Zz4%3D&amp;label=downloads&amp;labelColor=20242b&amp;color=15803d" alt="Total downloads" height="26" /></a>&nbsp;
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-GPL--3.0--only-1d4ed8?style=flat&amp;logo=opensourceinitiative&amp;logoColor=ffffff&amp;labelColor=20242b" alt="License: GPL-3.0-only" height="26" /></a>&nbsp;
   <a href="https://rustyard.store/apps/frame-rust/"><img src="https://rustyard.store/badge.svg" alt="Listed on Rustyard" height="26" /></a>
 </p>

@@ -321,7 +321,7 @@ mod tests {
             "tag_name": "v3.5.0",
             "assets": [{
                 "name":"frame-rust-v3.5.0-win64-portable.zip",
-                "browser_download_url":"https://github.com/aliumutidiz/frame-rust/releases/download/v3.5.0/frame-rust-v3.5.0-win64-portable.zip",
+                "browser_download_url":"https://github.com/turbo-neko/frame-rust/releases/download/v3.5.0/frame-rust-v3.5.0-win64-portable.zip",
                 "size":3,"digest":"sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
             }]
         }"#).unwrap()

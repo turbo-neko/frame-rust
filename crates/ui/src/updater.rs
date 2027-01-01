@@ -1,5 +1,5 @@
 //! Zero-dependency native Windows (`WinHttp`) auto-update checker & `.msi` installer launcher
-//! backed by GitHub Releases (`aliumutidiz/frame-rust`).
+//! backed by GitHub Releases (`turbo-neko/frame-rust` unofficial fork).
 
 #[cfg(windows)]
 use std::ffi::c_void;
@@ -27,7 +27,7 @@ use windows::core::PCWSTR;
 pub(crate) mod portable;
 
 /// GitHub repository queried for official releases.
-pub const GITHUB_REPO_OWNER: &str = "aliumutidiz";
+pub const GITHUB_REPO_OWNER: &str = "turbo-neko";
 /// GitHub repository name queried for official releases.
 pub const GITHUB_REPO_NAME: &str = "frame-rust";
 /// Current compiled application version (`Cargo.toml`).
@@ -1119,18 +1119,18 @@ mod tests {
     fn parses_github_release_payload_and_selects_msi_asset() {
         let sample = r###"{
             "tag_name": "v1.1.0",
-            "html_url": "https://github.com/aliumutidiz/frame-rust/releases/tag/v1.1.0",
+            "html_url": "https://github.com/turbo-neko/frame-rust/releases/tag/v1.1.0",
             "body": "## Highlights\n- Faster startup\n- New shaders",
             "prerelease": false,
             "draft": false,
             "assets": [
                 {
                     "name": "frame-rust-v1.1.0-win64-portable.zip",
-                    "browser_download_url": "https://github.com/aliumutidiz/frame-rust/releases/download/v1.1.0/frame-rust-v1.1.0-win64-portable.zip"
+                    "browser_download_url": "https://github.com/turbo-neko/frame-rust/releases/download/v1.1.0/frame-rust-v1.1.0-win64-portable.zip"
                 },
                 {
                     "name": "frame-rust-v1.1.0-win64-setup.msi",
-                    "browser_download_url": "https://github.com/aliumutidiz/frame-rust/releases/download/v1.1.0/frame-rust-v1.1.0-win64-setup.msi",
+                    "browser_download_url": "https://github.com/turbo-neko/frame-rust/releases/download/v1.1.0/frame-rust-v1.1.0-win64-setup.msi",
                     "size": 6098944
                 }
             ]
@@ -1152,7 +1152,7 @@ mod tests {
     #[test]
     fn rejects_untrusted_update_hosts() {
         assert!(
-            parse_trusted_github_https_url("https://github.com/aliumutidiz/frame-rust/a.msi")
+            parse_trusted_github_https_url("https://github.com/turbo-neko/frame-rust/a.msi")
                 .is_ok()
         );
         assert!(
@@ -1197,7 +1197,7 @@ mod tests {
     #[test]
     fn linux_never_self_updates() {
         assert!(is_portable_install());
-        let release = r#"{"tag_name":"v99.0.0","html_url":"https://github.com/aliumutidiz/frame-rust/releases/tag/v99.0.0","assets":[{"name":"a.msi","browser_download_url":"https://github.com/aliumutidiz/frame-rust/releases/download/v99.0.0/a.msi","size":1}]}"#;
+        let release = r#"{"tag_name":"v99.0.0","html_url":"https://github.com/turbo-neko/frame-rust/releases/tag/v99.0.0","assets":[{"name":"a.msi","browser_download_url":"https://github.com/turbo-neko/frame-rust/releases/download/v99.0.0/a.msi","size":1}]}"#;
         let result = without_installer(parse_github_release_json(release, "2.0.0"));
         assert!(result.update_available);
         assert!(result.msi_url.is_none() && result.msi_name.is_none());
@@ -1322,7 +1322,7 @@ mod tests {
     fn the_installer_is_the_newest_one_at_the_moment_of_installing() {
         let release = |version: &str| {
             let json = format!(
-                r#"{{"tag_name":"v{version}","html_url":"https://github.com/aliumutidiz/frame-rust/releases/tag/v{version}","assets":[{{"name":"a.msi","browser_download_url":"https://github.com/aliumutidiz/frame-rust/releases/download/v{version}/a.msi","size":1}}]}}"#
+                r#"{{"tag_name":"v{version}","html_url":"https://github.com/turbo-neko/frame-rust/releases/tag/v{version}","assets":[{{"name":"a.msi","browser_download_url":"https://github.com/turbo-neko/frame-rust/releases/download/v{version}/a.msi","size":1}}]}}"#
             );
             parse_github_release_json(&json, "1.0.0")
         };

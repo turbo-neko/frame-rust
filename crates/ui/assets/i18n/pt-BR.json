@@ -310,7 +310,7 @@
   "music.reapply": "Recarregar papel de parede",
   "music.showArtLabel": "Capa",
   "music.fetchHdCoversLabel": "Buscar capas de álbum em HD",
-  "music.fetchHdCoversHint": "Procura capas de maior resolução no Apple iTunes (envia o título e o artista da música para a Apple).",
+  "music.fetchHdCoversHint": "Procura capas de maior resolução no Apple iTunes e no YouTube (envia o título e o artista da música para a Apple e o YouTube).",
   "music.showControlsHint": "Anterior, pausa e próximo na área de trabalho.",
   "music.showControlsLabel": "Botões de reprodução",
   "music.showInfoLabel": "Música e artista",
